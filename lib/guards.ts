@@ -77,6 +77,9 @@ export function readConfig(env: Env = process.env) {
 
   return {
     mainnetEnabled: env.MAINNET_ENABLED === "true",
+    // The one header our proxy overwrites with the caller's address.
+    clientIpHeader:
+      envValue(env, "CLIENT_IP_HEADER") ?? (env.VERCEL ? "x-vercel-forwarded-for" : "x-forwarded-for"),
     // USDC has 7 decimals on Stellar, so the default 100000 is 0.01 USDC.
     minAmountBaseUnits: count("MIN_AMOUNT_BASE_UNITS", 100_000n),
     // Hard ceiling on one settlement's fee. A payment that simulates above it is
@@ -137,26 +140,31 @@ export function resetRateLimits(): void {
 }
 
 /**
- * Client IP for rate-limit bucketing.
- *
- * Order matters for correctness, not preference. The first three headers are
- * written by the platform and overwrite whatever the caller sent, so they are
- * trustworthy. `x-forwarded-for` is last because a caller can send their own —
- * and if we read it first, anyone could mint a fresh bucket per request by
- * varying it. It is only safe when a proxy you control rewrites it.
- *
- * The per-payer and per-payTo limits are unaffected either way: those addresses
- * come from the signed payload, not from a header.
+ * Client IP for rate-limit bucketing, from the single header the operator trusts
+ * (CLIENT_IP_HEADER). Every other header is ignored, because a caller can send
+ * any header their proxy does not overwrite and mint a fresh bucket per request.
  */
-const TRUSTED_IP_HEADERS = ["x-vercel-forwarded-for", "cf-connecting-ip", "x-real-ip"] as const;
+export function clientIp(headers: Headers, header: string = config.clientIpHeader): string {
+  return headers.get(header)?.split(",")[0]!.trim() || "unknown";
+}
 
-export function clientIp(headers: Headers): string {
-  for (const header of TRUSTED_IP_HEADERS) {
-    const value = headers.get(header);
-    if (value) return value.split(",")[0]!.trim();
+export class RateLimitedError extends Error {
+  constructor(readonly retryAfter: number) {
+    super("Too many requests. Nothing was broadcast.");
+    this.name = "RateLimitedError";
   }
-  const forwarded = headers.get("x-forwarded-for");
-  return forwarded ? forwarded.split(",")[0]!.trim() : "unknown";
+}
+
+/**
+ * Counts a payment against its payer and merchant. Call it only once the payment
+ * has verified: before that the addresses are claims, and anyone could use up
+ * someone else's limit by naming them.
+ */
+export function limitParties(payer: string | undefined, payTo: string): void {
+  const retryAfter =
+    hit(`payto:${payTo}`, config.rateLimit.payTo) ??
+    (payer ? hit(`payer:${payer}`, config.rateLimit.payer) : null);
+  if (retryAfter !== null) throw new RateLimitedError(retryAfter);
 }
 
 /* ------------------------------------------------------------------ *
@@ -171,8 +179,6 @@ export type PreflightInput = {
   network: string;
   asset: string;
   amount: string;
-  payTo: string;
-  payer?: string;
 };
 
 export type PreflightResult =
@@ -239,10 +245,8 @@ export async function preflight(input: PreflightInput): Promise<PreflightResult>
   }
 
   const limited =
-    hit(`global`, config.rateLimit.global) ??
-    hit(`ip:${input.ip}`, config.rateLimit.ip) ??
-    hit(`payto:${input.payTo}`, config.rateLimit.payTo) ??
-    (input.payer ? hit(`payer:${input.payer}`, config.rateLimit.payer) : null);
+    // Global last, so requests refused for one IP do not use up everyone's share.
+    hit(`ip:${input.ip}`, config.rateLimit.ip) ?? hit(`global`, config.rateLimit.global);
 
   if (limited !== null) {
     return {

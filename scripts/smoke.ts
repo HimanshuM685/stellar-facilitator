@@ -22,7 +22,7 @@ import { x402Client } from "@x402/core/client";
 import type { PaymentPayload, PaymentRequired, PaymentRequirements } from "@x402/core/types";
 import { createEd25519Signer } from "@x402/stellar";
 import { ExactStellarScheme } from "@x402/stellar/exact/client";
-import { isStellarAddress, tokenBalance, xlmBalance } from "../lib/chain";
+import { isStellarAddress, rpcConfigFor, tokenBalance, xlmBalance } from "../lib/chain";
 import { explorerTxUrl, isNetworkKey, NETWORKS, PAYMENT_EXTRA, type NetworkKey } from "../lib/networks";
 import { formatUnits, XLM_DECIMALS } from "../lib/units";
 
@@ -32,7 +32,7 @@ const arg = (name: string, fallback: string): string =>
 const network = arg("network", "testnet");
 assert.ok(isNetworkKey(network), `--network must be one of: ${Object.keys(NETWORKS).join(", ")}`);
 const net: NetworkKey = network;
-const { caip2, name: networkName, rpc, horizon, assets } = NETWORKS[net];
+const { caip2, name: networkName, assets } = NETWORKS[net];
 const asset = assets[0]!;
 
 const baseUrl = arg("url", process.env.NEXT_PUBLIC_FACILITATOR_URL || "http://localhost:3000").replace(/\/$/, "");
@@ -117,7 +117,7 @@ const paymentRequired: PaymentRequired = {
 };
 const client = x402Client.fromConfig({
   schemes: [
-    { network: caip2, client: new ExactStellarScheme(createEd25519Signer(secret, caip2), { url: rpc, horizonUrl: horizon }) },
+    { network: caip2, client: new ExactStellarScheme(createEd25519Signer(secret, caip2), rpcConfigFor(net)) },
   ],
   spendControls: { allowedAssets: [{ network: caip2, asset: asset.address, maxAmountPerPayment: amount.toString() }] },
 });

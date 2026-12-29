@@ -13,7 +13,7 @@ Counted per 60-second window.
 | Per `payTo` (merchant) | 120 / min | One merchant cannot either |
 | Facilitator-wide | 1200 / min | Bounds our RPC traffic |
 
-`/verify` and `/settle` both count, so a normal payment uses two. A refusal is `429` with a `Retry-After` header in seconds.
+`/verify` and `/settle` both count, so a normal payment uses two. The payer and merchant limits count only payments that pass verification, so nobody can use up yours by naming your address. A refusal is `429` with a `Retry-After` header in seconds.
 
 ## Settlement throughput
 
@@ -45,13 +45,14 @@ Mainnet settlement ships switched off. While it is off:
 
 - `/verify` keeps working
 - `/settle` returns `503 mainnet_disabled`
+- `/supported` leaves it out
 - `/health` reports that network as `disabled`
 
 Testnet is unaffected.
 
 ## What is not limited
 
-`/supported`, `/assets`, `/health` and the log endpoints are not rate limited.
+`/supported`, `/assets`, `/health` and the log endpoints are not rate limited. `/health` is cached for 10 seconds.
 
 ## If the limits do not fit
 

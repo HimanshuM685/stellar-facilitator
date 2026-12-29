@@ -5,4 +5,4 @@ const nextConfig = {
   pageExtensions: ["ts", "tsx", "mdx"],
 };
 
-export default createMDX({})(nextConfig);
+export default createMDX({ options: { remarkPlugins: ["remark-gfm"] } })(nextConfig);

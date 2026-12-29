@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { facilitatorFor } from "@/lib/facilitator";
 import { parseFacilitatorRequest, preflightResponse, errorResponse } from "@/lib/facilitator-http";
-import { preflight } from "@/lib/guards";
+import { limitParties, preflight } from "@/lib/guards";
 import { safeErrorMessage } from "@/lib/redact";
 
 export const dynamic = "force-dynamic";
@@ -14,7 +14,7 @@ export const dynamic = "force-dynamic";
 export async function POST(request: NextRequest) {
   const parsed = await parseFacilitatorRequest(request);
   if ("error" in parsed) return parsed.error;
-  const { net, payload, requirements, ip, payer } = parsed;
+  const { net, payload, requirements, ip } = parsed;
 
   const gate = await preflight({
     net,
@@ -24,8 +24,6 @@ export async function POST(request: NextRequest) {
     network: requirements.network,
     asset: requirements.asset,
     amount: requirements.amount,
-    payTo: requirements.payTo,
-    payer,
   });
 
   if (gate.kind !== "ok") {
@@ -36,6 +34,7 @@ export async function POST(request: NextRequest) {
 
   try {
     const result = await facilitatorFor(net).verify(payload, requirements);
+    if (result.isValid) limitParties(result.payer, requirements.payTo);
     // Library messages can carry raw RPC text.
     return NextResponse.json(result.invalidMessage ? { ...result, invalidMessage: safeErrorMessage(result.invalidMessage) } : result);
   } catch (error) {

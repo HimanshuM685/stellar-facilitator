@@ -1,4 +1,3 @@
-import { Suspense } from "react";
 import type { Metadata } from "next";
 import { NetworkProvider } from "@/components/network-provider";
 import { MotionProvider } from "@/components/motion";
@@ -43,17 +42,14 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <body style={{ background: "#000", color: "#fff" }} className="min-h-dvh font-sans">
         <div className="grain" aria-hidden="true" />
         <MotionSettle />
-        {/* NetworkProvider reads useSearchParams, so it needs a Suspense boundary. */}
-        <Suspense fallback={null}>
-          <NetworkProvider defaultNetwork={DEFAULT_NETWORK}>
-            <MotionProvider>
-              <MainnetBanner />
-              <SiteHeader />
-              {children}
-              <SiteFooter />
-            </MotionProvider>
-          </NetworkProvider>
-        </Suspense>
+        <NetworkProvider defaultNetwork={DEFAULT_NETWORK}>
+          <MotionProvider>
+            <MainnetBanner />
+            <SiteHeader />
+            {children}
+            <SiteFooter />
+          </MotionProvider>
+        </NetworkProvider>
       </body>
     </html>
   );

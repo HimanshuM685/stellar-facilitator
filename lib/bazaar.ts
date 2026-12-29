@@ -6,9 +6,11 @@
  *   - a payment for it settles through this facilitator (recordSettle), or
  *   - the merchant's own code registers it (registerMerchant).
  *
- * Either way it is shown only while VERIFIED: we call the URL ourselves and its
- * live 402 response must name that same pay-to on a network we serve. Claims in
- * a payment payload or a registration body are never trusted on their own.
+ * It is shown only while VERIFIED: we call the URL ourselves and its live 402
+ * response must name that same pay-to on a network we serve. It must also be on an
+ * origin the pay-to key has registered, since any host can serve a 402 naming
+ * someone else's address. Listing text comes from the live 402, never from a
+ * payment payload, which the payer writes.
  * Re-verified every 10 settles, or once a day, whichever comes first.
  */
 
@@ -26,7 +28,7 @@ import {
 } from "@x402/extensions/bazaar";
 import { isStellarAddress } from "./chain";
 import { db, ensureSchema } from "./db";
-import { networkByCaip2 } from "./networks";
+import { findAsset, networkByCaip2 } from "./networks";
 
 export type EndpointStatus = "pending" | "verified" | "mismatch" | "unreachable";
 
@@ -138,18 +140,33 @@ export type CheckResult = {
   network?: string;
 };
 
-/** The core rule: does this 402 pay `payTo` on a network we serve? Pure, so it is tested directly. */
+/**
+ * The core rule: does this 402 pay `payTo` in a way we can settle? Pure, so it is
+ * tested directly. The result keeps only the offers that do, because one 402 can
+ * also list offers that pay someone else.
+ */
 export function matchPayTo(paymentRequired: PaymentRequired, payTo: string): CheckResult {
   const accepts = paymentRequired.accepts ?? [];
   const ours = accepts.filter((a) => networkByCaip2(a.network));
   if (ours.length === 0) {
     return { status: "mismatch", detail: "402 offers no network this facilitator serves", paymentRequired };
   }
-  const hit = ours.find((a) => a.payTo === payTo);
-  if (!hit) {
+  const theirs = ours.filter((a) => a.payTo === payTo);
+  if (theirs.length === 0) {
     return { status: "mismatch", detail: "402 pays a different address than the one claimed", paymentRequired };
   }
-  return { status: "verified", detail: "live 402 pays the claimed address", paymentRequired, network: hit.network };
+  const usable = theirs.filter(
+    (a) => a.scheme === "exact" && findAsset(networkByCaip2(a.network)!.key, a.asset) && /^\d+$/.test(a.amount),
+  );
+  if (usable.length === 0) {
+    return { status: "mismatch", detail: "402 has no `exact` offer in a supported asset", paymentRequired };
+  }
+  return {
+    status: "verified",
+    detail: "live 402 pays the claimed address",
+    paymentRequired: { ...paymentRequired, accepts: usable },
+    network: usable[0]!.network,
+  };
 }
 
 /** One request: does this URL answer with a 402 that pays `payTo`? */
@@ -231,8 +248,12 @@ type EndpointRow = {
 
 const inFlight = new Set<string>();
 
-/** Writes a check outcome onto one row. Throws only if the database does. */
-async function storeCheck(id: string, result: CheckResult): Promise<void> {
+/**
+ * Writes the outcome of checking `payTo` onto one row, unless the row has been
+ * claimed for another address since. A verified 402 replaces the listing text
+ * outright; any other outcome leaves it alone. Throws only if the database does.
+ */
+async function storeCheck(id: string, payTo: string, result: CheckResult): Promise<void> {
   const pr = result.paymentRequired;
   const meta = pr?.resource ? sanitizeResourceServiceMetadata(pr.resource) : {};
   const discovery = (pr?.extensions as Record<string, unknown> | undefined)?.bazaar ?? null;
@@ -244,50 +265,53 @@ async function storeCheck(id: string, result: CheckResult): Promise<void> {
        last_checked_at = now(),
        settles_since_check = 0,
        verified_at = case when $2 = 'verified' then now() else verified_at end,
-       network = coalesce($4, network),
-       accepts = coalesce($5::jsonb, accepts),
-       service_name = coalesce($6, service_name),
-       icon_url = coalesce($7, icon_url),
-       tags = coalesce($8, tags),
-       description = coalesce($9, description),
-       mime_type = coalesce($10, mime_type),
-       discovery = coalesce($11::jsonb, discovery),
+       network = case when $2 = 'verified' then $4 else network end,
+       accepts = case when $2 = 'verified' then $5::jsonb else accepts end,
+       service_name = case when $2 = 'verified' then $6 else service_name end,
+       icon_url = case when $2 = 'verified' then $7 else icon_url end,
+       tags = case when $2 = 'verified' then $8::text[] else tags end,
+       description = case when $2 = 'verified' then $9 else description end,
+       mime_type = case when $2 = 'verified' then $10 else mime_type end,
+       discovery = case when $2 = 'verified' then $11::jsonb else discovery end,
        updated_at = now()
-     where id = $1`,
+     where id = $1 and pay_to = $12`,
     [
       id,
       result.status,
       result.detail,
       result.network ?? null,
-      result.status === "verified" && pr ? JSON.stringify(pr.accepts.filter((a) => networkByCaip2(a.network))) : null,
+      pr ? JSON.stringify(pr.accepts) : null,
       meta.serviceName ?? null,
       meta.iconUrl ?? null,
       meta.tags ?? null,
       pr?.resource?.description?.slice(0, 500) ?? null,
       pr?.resource?.mimeType?.slice(0, 100) ?? null,
       discovery ? JSON.stringify(discovery) : null,
+      payTo,
     ],
   );
 }
 
 /** Runs a check and stores the outcome. Never throws. */
 async function checkAndStore(id: string, url: string, method: string, payTo: string): Promise<CheckResult | null> {
-  if (inFlight.has(id)) return null;
-  inFlight.add(id);
+  // Keyed by claim, so a row's new claimant is not skipped while the old one is checked.
+  const key = `${id}:${payTo}`;
+  if (inFlight.has(key)) return null;
+  inFlight.add(key);
   try {
     const result = await verifyEndpoint(url, method, payTo);
-    await storeCheck(id, result);
+    await storeCheck(id, payTo, result);
     return result;
   } catch (error) {
     console.error("[bazaar] check failed:", (error as Error).message);
     return null;
   } finally {
-    inFlight.delete(id);
+    inFlight.delete(key);
   }
 }
 
 /** Defers work until the response is sent when inside a request; otherwise just runs it. */
-function background(task: () => Promise<unknown>): void {
+export function background(task: () => Promise<unknown>): void {
   try {
     after(task);
   } catch {
@@ -322,12 +346,6 @@ async function upsertEndpoint(fields: {
   method: string;
   payTo: string;
   source: "settle" | "register";
-  serviceName?: string;
-  description?: string;
-  mimeType?: string;
-  tags?: string[];
-  iconUrl?: string;
-  discovery?: unknown;
   countSettle: boolean;
 }): Promise<{ id: string; check: boolean } | { conflict: string }> {
   await ensureSchema();
@@ -344,21 +362,17 @@ async function upsertEndpoint(fields: {
 
   const rows = (await db().query(
     `insert into stellar_bazaar_endpoints
-       (resource_url, method, pay_to, origin, service_name, description, mime_type, tags, icon_url,
-        discovery, source, settle_count, settles_since_check)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12, $12)
+       (resource_url, method, pay_to, origin, source, settle_count, settles_since_check)
+     values ($1, $2, $3, $4, $5, $6, $6)
      on conflict (resource_url, method) do update set
        pay_to = excluded.pay_to,
        -- A different pay-to claim must be re-verified before it is shown.
        status = case when stellar_bazaar_endpoints.pay_to = excluded.pay_to then stellar_bazaar_endpoints.status else 'pending' end,
-       service_name = coalesce(excluded.service_name, stellar_bazaar_endpoints.service_name),
-       description = coalesce(excluded.description, stellar_bazaar_endpoints.description),
-       mime_type = coalesce(excluded.mime_type, stellar_bazaar_endpoints.mime_type),
-       tags = coalesce(excluded.tags, stellar_bazaar_endpoints.tags),
-       icon_url = coalesce(excluded.icon_url, stellar_bazaar_endpoints.icon_url),
-       discovery = coalesce(excluded.discovery, stellar_bazaar_endpoints.discovery),
-       settle_count = stellar_bazaar_endpoints.settle_count + $12,
-       settles_since_check = stellar_bazaar_endpoints.settles_since_check + $12,
+       -- Once signed for by this pay-to, a later payment does not undo it.
+       source = case when stellar_bazaar_endpoints.pay_to = excluded.pay_to and stellar_bazaar_endpoints.source = 'register'
+                     then 'register' else excluded.source end,
+       settle_count = stellar_bazaar_endpoints.settle_count + $6,
+       settles_since_check = stellar_bazaar_endpoints.settles_since_check + $6,
        updated_at = now()
      returning id::text`,
     [
@@ -366,12 +380,6 @@ async function upsertEndpoint(fields: {
       fields.method,
       fields.payTo,
       new URL(fields.url).origin,
-      fields.serviceName ?? null,
-      fields.description?.slice(0, 500) ?? null,
-      fields.mimeType?.slice(0, 100) ?? null,
-      fields.tags ?? null,
-      fields.iconUrl ?? null,
-      fields.discovery ? JSON.stringify(fields.discovery) : null,
       fields.source,
       fields.countSettle ? 1 : 0,
     ],
@@ -380,8 +388,8 @@ async function upsertEndpoint(fields: {
 }
 
 /**
- * Called after every successful settlement. Catalogs the paid resource and
- * schedules a (re-)check when due. Never throws, never delays the settle.
+ * Called after every successful settlement. Counts the payment, catalogs the paid
+ * resource and schedules a (re-)check when due. Never throws.
  */
 export async function recordSettle(payload: PaymentPayload, requirements: PaymentRequirements): Promise<void> {
   try {
@@ -400,18 +408,12 @@ export async function recordSettle(payload: PaymentPayload, requirements: Paymen
     // a row the sweep then retries forever.
     const claimedMethod = ((discovered && "method" in discovered && discovered.method) || "GET").toUpperCase();
     const method = PROBE_METHODS.includes(claimedMethod) ? claimedMethod : "GET";
-    const meta = sanitizeResourceServiceMetadata(payload.resource);
-    const bazaar = (payload.extensions as Record<string, unknown> | undefined)?.bazaar;
 
     const stored = await upsertEndpoint({
       url: `${url.origin}${url.pathname}`,
       method,
       payTo,
       source: "settle",
-      ...meta,
-      description: payload.resource?.description,
-      mimeType: payload.resource?.mimeType,
-      discovery: bazaar,
       countSettle: true,
     });
     // Someone else's endpoint, already verified for them: the payment stands,
@@ -494,7 +496,7 @@ export async function verifyRegistrationSignature(
   }
   // ponytail: account (`G…`) merchants only. A contract has no key to sign with,
   // so checking one means simulating its `__check_auth`. Until a merchant with a
-  // contract address asks, those are listed when a payment to them settles.
+  // contract address asks, those cannot be listed.
   try {
     const ok = Keypair.fromPublicKey(input.payTo).verifyMessage(
       registrationMessage(input),
@@ -517,7 +519,7 @@ export function parseRegistration(body: unknown): { error: string } | { input: P
   const b = body as Record<string, unknown>;
   if (!isStellarAddress(b.payTo)) return { error: "`payTo` must be a Stellar address." };
   if (!StrKey.isValidEd25519PublicKey(b.payTo)) {
-    return { error: "`payTo` must be a G… account to register. Contract addresses are listed when a payment to them settles." };
+    return { error: "`payTo` must be a G… account to register. Contract addresses cannot be listed." };
   }
   if (!Array.isArray(b.endpoints) || b.endpoints.length === 0) {
     return { error: "`endpoints` must be a non-empty array of URLs." };
@@ -566,8 +568,12 @@ async function refreshOwnEndpoint(url: string, method: string, payTo: string, re
     `select id::text from stellar_bazaar_endpoints where resource_url = $1 and method = $2 and pay_to = $3`,
     [url, method, payTo],
   )) as { id: string }[];
-  if (rows[0]) await storeCheck(rows[0].id, result);
+  if (rows[0]) await storeCheck(rows[0].id, payTo, result);
 }
+
+/** The claimed website, or "" unless an endpoint just verified is on that same origin. */
+export const provenWebsite = (website: string, verifiedUrls: string[]): string =>
+  verifiedUrls.some((url) => new URL(url).origin === website) ? website : "";
 
 /**
  * The merchant's own code tells us: "this is my pay-to, these are my x402
@@ -607,7 +613,7 @@ export async function registerMerchant(input: ParsedRegistration): Promise<Regis
         countSettle: false,
       });
       if ("conflict" in stored) return { url, method: method, status: "mismatch" as const, detail: stored.conflict };
-      await storeCheck(stored.id, result);
+      await storeCheck(stored.id, input.payTo, result);
       return { url, method: method, status: result.status, detail: result.detail };
     }),
   );
@@ -616,15 +622,17 @@ export async function registerMerchant(input: ParsedRegistration): Promise<Regis
   // written only for a caller that signed for this address (the route checked
   // that) and proved at least one endpoint paying it, so a card cannot be
   // rewritten by someone who merely hosts a 402 naming the address.
-  const proved = endpoints.some((e) => e.status === "verified");
-  if (proved && (input.name || input.website)) {
+  const verified = endpoints.filter((e) => e.status === "verified");
+  const proved = verified.length > 0;
+  const website = provenWebsite(input.website, verified.map((e) => e.url));
+  if (proved && (input.name || website)) {
     await db().query(
       `insert into stellar_bazaar_merchants (pay_to, name, website) values ($1, nullif($2, ''), nullif($3, ''))
        on conflict (pay_to) do update set
          name = coalesce(nullif($2, ''), stellar_bazaar_merchants.name),
          website = coalesce(nullif($3, ''), stellar_bazaar_merchants.website),
          updated_at = now()`,
-      [input.payTo, input.name, input.website],
+      [input.payTo, input.name, website],
     );
   }
 
@@ -632,7 +640,7 @@ export async function registerMerchant(input: ParsedRegistration): Promise<Regis
     merchant: {
       payTo: input.payTo,
       name: (proved && input.name) || null,
-      website: (proved && input.website) || null,
+      website: website || null,
     },
     endpoints,
   };
@@ -683,6 +691,17 @@ type Row = {
   settle_count: number;
 };
 
+/**
+ * What the public sees: verified, and on an origin this pay-to has signed for.
+ * A settlement alone proves neither, since the payer chooses the URL.
+ */
+const LISTED = `e.status = 'verified' and exists (
+  select 1 from stellar_bazaar_endpoints r
+   where r.pay_to = e.pay_to and r.origin = e.origin and r.source = 'register')`;
+
+/** For `accepts @> $n::jsonb`: one endpoint can be sold on both networks. */
+const onNetwork = (network: string) => JSON.stringify([{ network }]);
+
 const COLUMNS = `resource_url, method, pay_to, network, origin, service_name, description, mime_type, tags,
   icon_url, accepts, discovery, verified_at, settle_count`;
 
@@ -707,7 +726,7 @@ export type ListFilters = { payTo?: string; network?: string; type?: string; lim
 
 export async function listVerified(f: ListFilters): Promise<{ rows: Row[]; total: number }> {
   await ensureSchema();
-  const where = ["status = 'verified'"];
+  const where = [LISTED];
   const params: unknown[] = [];
   if (f.type && f.type !== "http") return { rows: [], total: 0 };
   if (f.payTo) {
@@ -715,8 +734,8 @@ export async function listVerified(f: ListFilters): Promise<{ rows: Row[]; total
     where.push(`pay_to = $${params.length}`);
   }
   if (f.network) {
-    params.push(f.network);
-    where.push(`network = $${params.length}`);
+    params.push(onNetwork(f.network));
+    where.push(`accepts @> $${params.length}::jsonb`);
   }
   if (f.query) {
     params.push(`%${f.query.replace(/[%_\\]/g, (c) => `\\${c}`)}%`);
@@ -728,11 +747,11 @@ export async function listVerified(f: ListFilters): Promise<{ rows: Row[]; total
   const clause = where.join(" and ");
   const [rows, count] = await Promise.all([
     db().query(
-      `select ${COLUMNS} from stellar_bazaar_endpoints where ${clause}
+      `select ${COLUMNS} from stellar_bazaar_endpoints e where ${clause}
         order by settle_count desc, verified_at desc limit $${params.length + 1} offset $${params.length + 2}`,
       [...params, f.limit, f.offset],
     ),
-    db().query(`select count(*)::int as total from stellar_bazaar_endpoints where ${clause}`, params),
+    db().query(`select count(*)::int as total from stellar_bazaar_endpoints e where ${clause}`, params),
   ]);
   return { rows: rows as Row[], total: Number(count[0]?.total ?? 0) };
 }
@@ -755,11 +774,11 @@ export type MerchantSummary = {
  */
 export async function listMerchants(filter: { network?: string; payTo?: string } = {}): Promise<MerchantSummary[]> {
   await ensureSchema();
-  const where = ["e.status = 'verified'"];
+  const where = [LISTED];
   const params: unknown[] = [];
   if (filter.network) {
-    params.push(filter.network);
-    where.push(`e.network = $${params.length}`);
+    params.push(onNetwork(filter.network));
+    where.push(`e.accepts @> $${params.length}::jsonb`);
   }
   if (filter.payTo) {
     params.push(filter.payTo);
@@ -770,7 +789,7 @@ export async function listMerchants(filter: { network?: string; payTo?: string }
             coalesce(m.name, max(e.service_name))       as name,
             coalesce(m.website, min(e.origin))          as website,
             max(e.icon_url)                             as icon_url,
-            array_agg(distinct e.network) filter (where e.network is not null) as networks,
+            jsonb_path_query_array(jsonb_agg(e.accepts), '$[*][*].network') as networks,
             count(*)::int                               as endpoint_count,
             sum(e.settle_count)::int                    as settle_count,
             max(e.verified_at)                          as last_verified_at
@@ -787,7 +806,7 @@ export async function listMerchants(filter: { network?: string; payTo?: string }
     name: (r.name as string | null) ?? null,
     website: (r.website as string | null) ?? null,
     iconUrl: (r.icon_url as string | null) ?? null,
-    networks: (r.networks as string[] | null) ?? [],
+    networks: [...new Set((r.networks as string[] | null) ?? [])],
     endpointCount: Number(r.endpoint_count ?? 0),
     settleCount: Number(r.settle_count ?? 0),
     lastVerifiedAt: (r.last_verified_at as string | null) ?? null,

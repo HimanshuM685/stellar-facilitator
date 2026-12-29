@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, Suspense, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { isNetworkKey, NETWORKS, type NetworkDef, type NetworkKey } from "@/lib/networks";
 
@@ -32,8 +32,6 @@ export function NetworkProvider({
 }) {
   const router = useRouter();
   const pathname = usePathname();
-  const searchParams = useSearchParams();
-  const fromUrl = searchParams.get("network");
 
   // Server and first client render must agree, so the stored preference is only
   // applied after mount. Without this the markup would mismatch for anyone whose
@@ -44,17 +42,21 @@ export function NetworkProvider({
     if (isNetworkKey(saved)) setStored(saved);
   }, []);
 
-  const key: NetworkKey = isNetworkKey(fromUrl) ? fromUrl : (stored ?? defaultNetwork);
+  const key: NetworkKey = stored ?? defaultNetwork;
+
+  const save = useCallback((next: NetworkKey) => {
+    window.localStorage.setItem(STORAGE_KEY, next);
+    setStored(next);
+  }, []);
 
   const setNetwork = useCallback(
     (next: NetworkKey) => {
-      window.localStorage.setItem(STORAGE_KEY, next);
-      setStored(next);
-      const params = new URLSearchParams(searchParams.toString());
+      save(next);
+      const params = new URLSearchParams(window.location.search);
       params.set("network", next);
       router.replace(`${pathname}?${params.toString()}`, { scroll: false });
     },
-    [pathname, router, searchParams],
+    [pathname, router, save],
   );
 
   const value = useMemo<NetworkContextValue>(
@@ -62,7 +64,27 @@ export function NetworkProvider({
     [key, setNetwork],
   );
 
-  return <NetworkContext.Provider value={value}>{children}</NetworkContext.Provider>;
+  return (
+    <NetworkContext.Provider value={value}>
+      <Suspense fallback={null}>
+        <NetworkFromUrl onRead={save} />
+      </Suspense>
+      {children}
+    </NetworkContext.Provider>
+  );
+}
+
+/**
+ * Applies a `?network=` in the URL, and saves it so it survives links that do not
+ * carry it. On its own because useSearchParams stops everything up to the nearest
+ * Suspense boundary from being rendered on the server.
+ */
+function NetworkFromUrl({ onRead }: { onRead: (network: NetworkKey) => void }) {
+  const fromUrl = useSearchParams().get("network");
+  useEffect(() => {
+    if (isNetworkKey(fromUrl)) onRead(fromUrl);
+  }, [fromUrl, onRead]);
+  return null;
 }
 
 export function useNetwork(): NetworkContextValue {

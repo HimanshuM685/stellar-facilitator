@@ -19,7 +19,7 @@ export const maxDuration = 120;
 export async function POST(request: NextRequest) {
   const parsed = await parseFacilitatorRequest(request);
   if ("error" in parsed) return parsed.error;
-  const { net, payload, requirements, ip, payer } = parsed;
+  const { net, payload, requirements, ip } = parsed;
 
   const gate = await preflight({
     net,
@@ -29,8 +29,6 @@ export async function POST(request: NextRequest) {
     network: requirements.network,
     asset: requirements.asset,
     amount: requirements.amount,
-    payTo: requirements.payTo,
-    payer,
   });
 
   if (gate.kind !== "ok") {

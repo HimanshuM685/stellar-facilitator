@@ -6,14 +6,21 @@
 
 import { NextResponse, type NextRequest } from "next/server";
 import type { PaymentPayload, PaymentRequirements } from "@x402/core/types";
-import { readAuthorization } from "./chain";
+import { hasPreconditions, isStellarAddress } from "./chain";
 import { networkKeyForCaip2 } from "./facilitator";
-import { clientIp, type PreflightResult } from "./guards";
+import { clientIp, RateLimitedError, type PreflightResult } from "./guards";
 import { NETWORK_KEYS, NETWORKS, type NetworkKey } from "./networks";
 
 type Parsed =
-  | { net: NetworkKey; payload: PaymentPayload; requirements: PaymentRequirements; ip: string; payer?: string }
+  | { net: NetworkKey; payload: PaymentPayload; requirements: PaymentRequirements; ip: string }
   | { error: NextResponse };
+
+/**
+ * The library polls for this many seconds while the payment holds a source
+ * account. 300 is the @x402/core middleware default, so it has to be accepted.
+ */
+const MIN_TIMEOUT_SECONDS = 10;
+const MAX_TIMEOUT_SECONDS = 300;
 
 const badRequest = (message: string) =>
   NextResponse.json({ error: "bad_request", message }, { status: 400 });
@@ -50,6 +57,19 @@ export async function parseFacilitatorRequest(request: NextRequest): Promise<Par
     }
   }
 
+  if (!isStellarAddress(requirements.payTo)) {
+    return { error: badRequest("`paymentRequirements.payTo` must be a Stellar address.") };
+  }
+  // Optional here: the library falls back to 60.
+  const timeout: unknown = requirements.maxTimeoutSeconds ?? 60;
+  if (!Number.isInteger(timeout) || Number(timeout) < MIN_TIMEOUT_SECONDS || Number(timeout) > MAX_TIMEOUT_SECONDS) {
+    return {
+      error: badRequest(
+        `\`paymentRequirements.maxTimeoutSeconds\` must be a whole number from ${MIN_TIMEOUT_SECONDS} to ${MAX_TIMEOUT_SECONDS}.`,
+      ),
+    };
+  }
+
   const net = networkKeyForCaip2(requirements.network);
   if (!net) {
     const served = NETWORK_KEYS.map((k) => NETWORKS[k].caip2).join(", ");
@@ -64,7 +84,11 @@ export async function parseFacilitatorRequest(request: NextRequest): Promise<Par
     };
   }
 
-  return { net, payload, requirements, ip: clientIp(request.headers), payer: readAuthorization(net, payload)?.payer };
+  if (hasPreconditions(net, payload)) {
+    return { error: badRequest("The payment transaction must not carry ledger bounds or other preconditions.") };
+  }
+
+  return { net, payload, requirements, ip: clientIp(request.headers) };
 }
 
 /**
@@ -99,6 +123,12 @@ export function errorResponse(
   error: unknown,
   asProtocolVerdict: (reason: string, message: string) => NextResponse,
 ): NextResponse {
+  if (error instanceof RateLimitedError) {
+    return NextResponse.json(
+      { error: "rate_limited", message: error.message },
+      { status: 429, headers: { "Retry-After": String(error.retryAfter) } },
+    );
+  }
   console.error(`[${phase}] unexpected failure:`, (error as Error)?.message ?? error);
   return asProtocolVerdict("unexpected_error", `The facilitator could not complete ${phase}.`);
 }

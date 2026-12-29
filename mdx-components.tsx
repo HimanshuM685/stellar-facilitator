@@ -64,8 +64,7 @@ export function useMDXComponents(components: MDXComponents): MDXComponents {
           </a>
         );
       }
-      // Internal links go through next/link so docs navigation stays client-side
-      // and the ?network= selection survives the hop.
+      // Internal links go through next/link so docs navigation stays client-side.
       return target.startsWith("/") ? (
         <Link href={target} {...rest}>
           {children}

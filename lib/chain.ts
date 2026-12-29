@@ -10,10 +10,22 @@ import { NETWORK_KEYS, NETWORKS, type AssetDef, type NetworkKey } from "./networ
 
 const servers = new Map<NetworkKey, rpc.Server>();
 
+/**
+ * The endpoints the server uses. An operator's RPC_URL_* may carry an API key,
+ * so it is read here and never put in NETWORKS, which pages render.
+ */
+export function rpcConfigFor(net: NetworkKey): { url: string; horizonUrl: string } {
+  const suffix = net.toUpperCase();
+  return {
+    url: process.env[`RPC_URL_${suffix}`] || NETWORKS[net].rpc,
+    horizonUrl: process.env[`HORIZON_URL_${suffix}`] || NETWORKS[net].horizon,
+  };
+}
+
 export function rpcFor(net: NetworkKey): rpc.Server {
   let server = servers.get(net);
   if (!server) {
-    const url = NETWORKS[net].rpc;
+    const { url } = rpcConfigFor(net);
     server = new rpc.Server(url, { allowHttp: url.startsWith("http://") });
     servers.set(net, server);
   }
@@ -162,6 +174,28 @@ export function readAuthorization(net: NetworkKey, payload: unknown): Authorizat
     return undefined;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * True when the payer's transaction carries preconditions. @x402/stellar copies
+ * them into the transaction we submit, so they could make it impossible to
+ * include while it holds a source account. Real clients set none.
+ */
+export function hasPreconditions(net: NetworkKey, payload: unknown): boolean {
+  try {
+    const xdr = (payload as { payload?: { transaction?: unknown } }).payload?.transaction;
+    if (typeof xdr !== "string") return false;
+    const tx = new Transaction(xdr, NETWORKS[net].passphrase);
+    return Boolean(
+      tx.ledgerBounds ||
+        tx.minAccountSequence ||
+        tx.minAccountSequenceAge ||
+        tx.minAccountSequenceLedgerGap ||
+        tx.extraSigners?.length,
+    );
+  } catch {
+    return false; // Unparseable: the library rejects it with its own reason.
   }
 }
 

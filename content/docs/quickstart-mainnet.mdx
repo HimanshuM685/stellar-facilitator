@@ -8,7 +8,7 @@ Mainnet settlement is behind a switch, `MAINNET_ENABLED`, that ships **off**:
 {`curl -s {{facilitatorUrl}}/health | jq '.networks[] | select(.network=="mainnet")'`}
 </NetCode>
 
-- `status: "disabled"`: `/verify` works, `/settle` returns `503 mainnet_disabled`.
+- `status: "disabled"`: `/verify` works, `/settle` returns `503 mainnet_disabled`, and `/supported` leaves mainnet out.
 - `status: "ok"`: settlement is live. `spendableXlm` and `minSettlesLeft` tell you how much runway the fee account has.
 - `status: "degraded"`: the RPC is unreachable, an account is missing, or the fee account is below its floor. See [limits](/docs/limits).
 

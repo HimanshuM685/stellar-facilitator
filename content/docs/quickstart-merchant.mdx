@@ -209,12 +209,12 @@ You want a `402` and a `PAYMENT-REQUIRED` header. Base64-decode it and check `as
 
 ## Get discovered
 
-Add a name, icon, tags and input/output docs to your route and you are listed in the [Bazaar](/bazaar), where agents look for APIs to pay. See [List your API in the Bazaar](/docs/bazaar).
+Add a name, icon, tags and input/output docs to your route, register it once, and you are listed in the [Bazaar](/bazaar), where agents look for APIs to pay. See [List your API in the Bazaar](/docs/bazaar).
 
 ## Things to get right before production
 
 - **`payTo` is where the money lands**, and it needs a USDC trustline on the network you use. Testnet and mainnet trustlines are separate.
 - **Never change the case of an address.** Stellar addresses are upper-case base32 with a checksum. Code ported from an EVM chain often lower-cases addresses, which here produces something that is not an address at all.
-- **Give your handler room.** The authorization expires roughly `maxTimeoutSeconds` after it was signed, and settlement happens *after* your handler returns. If your handler can take 40 seconds, 60 is too tight.
+- **Give your handler room.** The authorization expires roughly `maxTimeoutSeconds` after it was signed, and settlement happens *after* your handler returns. If your handler can take 40 seconds, 60 is too tight. We accept 10 to 300.
 - **Charge at least 0.01 USDC.** We do not sponsor smaller payments. See [limits](/docs/limits).
 - **Handle a 402 that stays 402.** Settlement can fail after a valid verification. Treat it as a retryable failure, not a successful sale.

@@ -4,7 +4,7 @@ Stellar has a mainnet, a Testnet and a Futurenet. This facilitator serves the fi
 
 **Testnet (`stellar:testnet`)** for anything that is not production. Friendbot gives you free XLM and the [Circle faucet](https://faucet.circle.com) gives you free USDC. Build here.
 
-**Mainnet (`stellar:pubnet`)** for real money. This instance's mainnet settlement is behind a switch, `MAINNET_ENABLED`, which ships as `false`. While it is off, `/verify` answers normally and `/settle` returns `503 mainnet_disabled`, so you can check an integration without anyone spending anything. Then flip the switch, or [run your own instance](/docs/self-host).
+**Mainnet (`stellar:pubnet`)** for real money. This instance's mainnet settlement is behind a switch, `MAINNET_ENABLED`, which ships as `false`. While it is off, `/verify` answers normally and `/settle` returns `503 mainnet_disabled`, and `/supported` leaves mainnet out, so x402 middleware will not offer it. To settle, flip the switch, or [run your own instance](/docs/self-host).
 
 > **Testnet is reset regularly**, which deletes every account, trustline and balance. The Stellar Development Foundation announces the dates. If a setup that worked yesterday reports missing accounts, this is the first thing to check. See [Testnet setup](/docs/quickstart-testnet#after-a-testnet-reset).
 

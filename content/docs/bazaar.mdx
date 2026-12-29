@@ -5,10 +5,11 @@ It is the standard x402 Bazaar discovery extension: agents read it with the offi
 ## How an endpoint gets listed
 
 1. **It gets into the catalog** when a payment for it settles through this facilitator, or when your code registers it (below).
-2. **We verify it.** We call the endpoint ourselves. Its live `402` must name the same pay-to address, on a network we serve. If it does, it is listed under that address. If it pays someone else, or does not answer with a valid `402`, it is not shown.
-3. **We keep checking.** Every endpoint is re-verified every 10 payments or once a day, whichever comes first. If it stops matching, it drops out of the Bazaar until it matches again.
+2. **We verify it.** We call the endpoint ourselves. Its live `402` must name the same pay-to address, on a network we serve. It must offer the `exact` scheme in a supported asset. If it pays someone else, or does not answer with a valid `402`, it is not shown.
+3. **You sign for the origin.** An endpoint is shown only once your pay-to key has registered at least one endpoint on the same origin. Until then a paid endpoint waits in the catalog, because anyone can host a `402` that names your address.
+4. **We keep checking.** Every endpoint is re-verified every 10 payments or once a day, whichever comes first. If it stops matching, it drops out of the Bazaar until it matches again.
 
-Nothing in a payment or a registration is trusted on its own. The live `402` from your server is the proof.
+Nothing in a payment or a registration is trusted on its own. The proof is the live `402` from your server together with your key's signature. Everything on a listing comes from that `402`, never from a payer.
 
 ## 1. Describe your endpoint
 
@@ -72,11 +73,11 @@ app.use(
 
 The HTTP method comes from the route key (`"POST /x402/top-up"`), which is why `bazaarResourceServerExtension` is registered.
 
-That alone is enough: the first payment that settles through us lists the endpoint.
+Then register once per origin, below. After that, any other endpoint on that origin is listed when its first payment settles through us.
 
-## 2. Register up front (optional)
+## 2. Register your origin
 
-To be listed before your first sale, or to list several endpoints at once, have your code call `/discovery/register`. The registration has to be **signed by your pay-to key**, which is what proves the address is yours:
+Have your code call `/discovery/register` with one or more of your endpoints. The registration has to be **signed by your pay-to key**, which is what proves the address is yours:
 
 <NetCode filename="register.ts">
 {`import { Keypair } from "@stellar/stellar-sdk";
@@ -135,10 +136,10 @@ Call it again any time, say on deploy, to re-check everything. Rules:
 
 - Endpoints must be public `https://` URLs, `GET` or `POST`, up to 25 per call. A route template (`/items/{id}`) is refused: we have to call a concrete URL to see its 402.
 - `status` is `verified` (listed), `mismatch` (its 402 pays another address or another chain, or another pay-to is already verified for that exact URL and method) or `unreachable` (no answer, not a `402`, or no valid `PAYMENT-REQUIRED` header).
-- `name` and `website` are optional. Without them we use your `serviceName` and the endpoint's origin. Both are covered by the signature, so send them as `""` when you omit them.
+- `name` and `website` are optional. Without them we use your `serviceName` and the endpoint's origin. `website` is saved only when it is the origin of an endpoint verified in the same call, so with an API on `api.acme.example` you cannot claim `acme.example`. Both are covered by the signature, so send them as `""` when you omit them.
 - `issuedAt` must be within 10 minutes of our clock. Sign a fresh registration each time you call; a stale one gets `401`.
 - The signature is a [SEP-53](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0053.md) message signature in base64, from the `payTo` account's own key.
-- A contract address (`C…`) as `payTo` cannot register, because a contract has no key to sign with. A settled payment still lists it.
+- A contract address (`C…`) as `payTo` cannot register, because a contract has no key to sign with, so it cannot be listed.
 
 **Two proofs, and nothing is written without both.** The signature proves the address is yours. Your endpoint's live `402` proves the endpoint is yours. Neither is enough alone: a 402 is just a header served by whatever host is being called, so without the signature anyone who can put a web server on the internet could serve a 402 naming *your* address, attach their URL to your listing, and rewrite your name and website. A registration that fails either check creates no listing, changes no listing, and leaves your `name` and `website` untouched — and a stranger cannot register your URL under their own address either, because yours is already verified.
 

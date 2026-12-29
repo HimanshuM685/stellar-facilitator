@@ -119,7 +119,7 @@ const signer = createEd25519Signer(process.env.AGENT_SECRET_KEY!, network);
 const fetchWithPayment = wrapFetchWithPaymentFromConfig(fetch, {
   schemes: [{ network, client: new ExactStellarScheme(signer${rpc}) }],
   spendControls: {
-    allowedAssets: [{ network, asset: "${a?.asset ?? net.assets[0]!.address}", maxAmountPerPayment: "${a?.amount ?? "100000"}" }],
+    allowedAssets: [{ network, asset: ${JSON.stringify(a?.asset ?? net.assets[0]!.address)}, maxAmountPerPayment: ${JSON.stringify(a?.amount ?? "100000")} }],
   },
 });
 

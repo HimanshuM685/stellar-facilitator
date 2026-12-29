@@ -17,6 +17,11 @@ export function db(): NeonQueryFunction<false, false> {
   if (!cached) {
     const url = process.env.DATABASE_URL;
     if (!url) throw new Error("DATABASE_URL is not set");
+    // This driver talks HTTPS to Neon's own API and puts the whole connection
+    // string in a header, so any other host would fail and be sent the password.
+    if (!URL.canParse(url) || !new URL(url).hostname.endsWith(".neon.tech")) {
+      throw new Error("DATABASE_URL must be a Neon database (host ending in .neon.tech)");
+    }
     cached = neon(url);
   }
   return cached;

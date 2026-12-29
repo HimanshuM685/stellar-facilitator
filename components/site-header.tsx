@@ -97,7 +97,7 @@ export function SiteHeader() {
         </nav>
 
         <div className="relative z-[80] flex items-center justify-self-end gap-2 appear appear--scale [--d:0.34s]">
-          <div className="hidden min-[1100px]:block">
+          <div className="hidden min-[901px]:block">
             <NetworkSwitch />
           </div>
           <Link href="/docs/quickstart-merchant" className="btn-text btn-text--strong header-cta">

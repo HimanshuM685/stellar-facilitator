@@ -171,7 +171,8 @@ Request and response shapes, and every error code: [content/docs/api-reference.m
 | --- | --- |
 | `FACILITATOR_SECRET_KEY` | Required. Pays every fee. |
 | `CHANNEL_SECRET_KEYS` | Optional. One more parallel settlement per key. |
-| `DATABASE_URL` | Optional. Postgres for the log and the Bazaar. |
+| `DATABASE_URL` | Optional. Neon Postgres (no other host) for the log and the Bazaar. |
+| `CLIENT_IP_HEADER` | The header your proxy overwrites with the caller's address. `x-forwarded-for` by default. |
 | `MAINNET_ENABLED` | `false` by default. Must be exactly `true` to settle real USDC. |
 | `RPC_URL_MAINNET` | Defaults to a community endpoint. Use a provider in production. |
 

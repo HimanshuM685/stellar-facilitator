@@ -93,7 +93,7 @@ A request can wait up to 20 seconds for a free account and then for a ledger to 
 
 `signers` lists every account of ours that signs settlement transactions: the channel accounts, if any, and the one that pays the fees. `/health` names the fee payer.
 
-Mainnet appears here even when its settlement is switched off, so that your server starts up against it and `/verify` works. [/health](#get-health) tells you which.
+Only networks this instance settles appear here. While mainnet settlement is switched off, `stellar:pubnet` is absent, so x402 middleware does not offer it. [/health](#get-health) reports it as `disabled`.
 
 ## GET /assets
 
@@ -164,6 +164,8 @@ Per-network state. Returns `200` when healthy and `503` when degraded, so it wor
 | `minSettlesLeft` | `spendableXlm` divided by the fee ceiling. The real number is higher, because normal fees are below the ceiling. |
 | `db` | The payment log's database. Settlement works without it, so it does not affect `status`. |
 
+The answer is cached for 10 seconds.
+
 A `disabled` network does not make the service `degraded`: mainnet being off is a configuration, not an outage.
 
 ## GET /api/logs
@@ -224,7 +226,7 @@ The x402 Bazaar catalog, in the official shape read by `withBazaar(client).exten
 
 ## POST /discovery/register
 
-A merchant declares its pay-to address and x402 endpoints, signed by the `payTo` key. Body, message format and response: see [registering](/docs/bazaar#2-register-up-front-optional).
+A merchant declares its pay-to address and x402 endpoints, signed by the `payTo` key. Body, message format and response: see [registering](/docs/bazaar#2-register-your-origin).
 
 | Status | When |
 | --- | --- |
@@ -236,7 +238,7 @@ A merchant declares its pay-to address and x402 endpoints, signed by the `payTo`
 
 ## GET /api/bazaar
 
-Merchant cards behind the [Bazaar](/bazaar) page: one per pay-to address with at least one verified endpoint, up to 200, most-paid first. `?network=testnet|mainnet` filters by network.
+Merchant cards behind the [Bazaar](/bazaar) page: one per pay-to address with at least one listed endpoint, up to 200, most-paid first. `?network=testnet|mainnet` filters by network.
 
 ```json
 {
@@ -303,6 +305,7 @@ Verdicts about a payment come back with `200` and `isValid: false` or `success: 
 | `invalid_amount` | `amount` was not a positive integer string |
 | `amount_below_minimum` | Under 0.01 USDC |
 | `duplicate_settlement` | This authorization is being settled, or was in the last minute |
+| `settlement_unconfirmed` | Broadcast, but we could not confirm the result. It may have gone through: check `transaction` before retrying. |
 
 **From `@x402/stellar`, on verify**
 
@@ -323,14 +326,14 @@ Verdicts about a payment come back with `200` and `isValid: false` or `success: 
 | --- | --- |
 | `settle_exact_stellar_transaction_submission_retryable` | The network asked us to try later. Nothing was included; retry the same payment. |
 | `settle_exact_stellar_transaction_submission_failed` | The network refused the transaction |
-| `settle_exact_stellar_transaction_failed` | It failed on-chain, or was not confirmed in time. Check `transaction`. |
+| `settle_exact_stellar_transaction_failed` | It failed on-chain |
 | `unexpected_settle_error` | Usually an RPC failure. If `transaction` is not empty, check it before retrying. |
 
 **Operational refusals** use HTTP status codes, because they are about us rather than the payment:
 
 | Status | `error` | Meaning |
 | --- | --- | --- |
-| `400` | `bad_request` | Malformed body |
+| `400` | `bad_request` | Malformed body, a `payTo` that is not a Stellar address, `maxTimeoutSeconds` outside 10 to 300, or a transaction with ledger bounds or other preconditions |
 | `400` | `unsupported_network` | Network not served |
 | `429` | `rate_limited` | Over a per-IP, per-payer, per-merchant or global limit |
 | `503` | `settle_busy` | Every settlement account was occupied. `Retry-After: 5`. |

@@ -33,6 +33,7 @@ export type NetworkDef = {
   name: string;
   /** Mixed into every signature, which is what binds one to a single network. */
   passphrase: string;
+  /** Public endpoint, safe to show in docs and browsers. The server calls `rpcConfigFor` in lib/chain.ts. */
   rpc: string;
   /** @x402/stellar reads recent ledger close times from Horizon to bound expiry. */
   horizon: string;
@@ -55,8 +56,8 @@ export const NETWORKS: Record<NetworkKey, NetworkDef> = {
     caip2: "stellar:testnet",
     name: "Stellar Testnet",
     passphrase: "Test SDF Network ; September 2015",
-    rpc: process.env.RPC_URL_TESTNET || "https://soroban-testnet.stellar.org",
-    horizon: process.env.HORIZON_URL_TESTNET || "https://horizon-testnet.stellar.org",
+    rpc: "https://soroban-testnet.stellar.org",
+    horizon: "https://horizon-testnet.stellar.org",
     explorer: "https://stellar.expert/explorer/testnet",
     faucet: "https://faucet.circle.com",
     friendbot: "https://friendbot.stellar.org",
@@ -76,8 +77,8 @@ export const NETWORKS: Record<NetworkKey, NetworkDef> = {
     caip2: "stellar:pubnet",
     name: "Stellar",
     passphrase: "Public Global Stellar Network ; September 2015",
-    rpc: process.env.RPC_URL_MAINNET || "https://mainnet.sorobanrpc.com",
-    horizon: process.env.HORIZON_URL_MAINNET || "https://horizon.stellar.org",
+    rpc: "https://mainnet.sorobanrpc.com",
+    horizon: "https://horizon.stellar.org",
     explorer: "https://stellar.expert/explorer/public",
     faucet: null,
     friendbot: null,

@@ -57,19 +57,12 @@ async function networkHealth(net: NetworkKey, keys: FacilitatorKeys): Promise<Ne
   }
 }
 
-/**
- * GET /health — operational state per network. Safe to expose publicly: it
- * reveals the signer address (which is on-chain anyway) and balances, never a key.
- */
-export async function GET() {
+async function readHealth(): Promise<{ body: object; status: number }> {
   let keys: FacilitatorKeys;
   try {
     keys = facilitatorKeys();
   } catch (error) {
-    return NextResponse.json(
-      { status: "degraded", detail: (error as Error).message, networks: [] },
-      { status: 503 },
-    );
+    return { body: { status: "degraded", detail: (error as Error).message, networks: [] }, status: 503 };
   }
 
   const [networks, db] = await Promise.all([
@@ -79,8 +72,23 @@ export async function GET() {
 
   // The database only holds the public log; settlement works without it.
   const degraded = networks.some((n) => n.status === "degraded");
-  return NextResponse.json(
-    { status: degraded ? "degraded" : "ok", signer: keys.payer, db: db ? "ok" : "unreachable", networks },
-    { status: degraded ? 503 : 200 },
-  );
+  return {
+    body: { status: degraded ? "degraded" : "ok", signer: keys.payer, db: db ? "ok" : "unreachable", networks },
+    status: degraded ? 503 : 200,
+  };
+}
+
+const CACHE_MS = 10_000;
+let cached: { at: number; health: ReturnType<typeof readHealth> } | undefined;
+
+/**
+ * GET /health — operational state per network. Safe to expose publicly: it
+ * reveals the signer address (which is on-chain anyway) and balances, never a key.
+ * Callers share one read per 10 seconds, so polling cannot use up the RPC quota
+ * that /settle depends on.
+ */
+export async function GET() {
+  if (!cached || Date.now() - cached.at > CACHE_MS) cached = { at: Date.now(), health: readHealth() };
+  const { body, status } = await cached.health;
+  return NextResponse.json(body, { status });
 }

@@ -17,6 +17,7 @@ import {
   Keypair,
   nativeToScVal,
   Operation,
+  Transaction,
   TransactionBuilder,
   xdr,
 } from "@stellar/stellar-sdk";
@@ -29,7 +30,7 @@ process.env.RATE_LIMIT_PAYER_PER_MIN = "2";
 process.env.RATE_LIMIT_PAYTO_PER_MIN = "1000";
 process.env.RATE_LIMIT_GLOBAL_PER_MIN = "1000";
 
-const { preflight, resetRateLimits, clientIp, readConfig } = await import("../lib/guards");
+const { preflight, limitParties, RateLimitedError, resetRateLimits, clientIp, readConfig } = await import("../lib/guards");
 const { NETWORKS, findAsset } = await import("../lib/networks");
 const { safeErrorMessage } = await import("../lib/redact");
 
@@ -176,23 +177,22 @@ await check("rate limits are per IP, not global", async () => {
 
 // No FACILITATOR_SECRET_KEY in this run, so the signer cannot be read. Settle
 // must refuse with a clear 503 rather than throw.
-// The per-payer limit existed in the config and in the docs but nothing ever
-// passed `payer`, so it never fired. The address comes from the signed payload,
-// not a header, which is why it is the one bucket a caller cannot rotate.
-await check("the per-payer rate limit trips across different IPs", async () => {
+// Counted only after a payment verifies. Counting claimed addresses in preflight
+// let anyone use up a chosen payer's or merchant's limit.
+await check("payer and merchant limits are separate from preflight", async () => {
   resetRateLimits();
   const payer = Keypair.random().publicKey();
-  for (let i = 0; i < 2; i += 1) {
-    const result = await preflight({ ...base, ip: `198.51.100.6${i}`, payer });
-    assert.equal(result.kind, "ok", `request ${i + 1} should pass`);
-  }
-  const limited = await preflight({ ...base, ip: "198.51.100.69", payer });
-  assert.equal(limited.kind, "http");
-  assert.equal(limited.kind === "http" && limited.reason, "rate_limited");
+  limitParties(payer, MERCHANT);
+  limitParties(payer, MERCHANT);
+  assert.throws(() => limitParties(payer, MERCHANT), RateLimitedError);
+  limitParties(Keypair.random().publicKey(), MERCHANT);
+  assert.equal((await preflight({ ...base, ip: "198.51.100.70" })).kind, "ok");
+});
 
-  // A different payer on a fresh IP is unaffected.
-  const other = await preflight({ ...base, ip: "198.51.100.70", payer: Keypair.random().publicKey() });
-  assert.equal(other.kind, "ok");
+await check("requests refused per IP do not use up the global limit", async () => {
+  resetRateLimits();
+  for (let i = 0; i < 1100; i += 1) await preflight({ ...base, ip: "198.51.100.71" });
+  assert.equal((await preflight({ ...base, ip: "198.51.100.72" })).kind, "ok");
 });
 
 /** A payload shaped like a real client's: one `transfer` call with a signed auth entry. */
@@ -376,30 +376,56 @@ await check("settle refuses when the signer is unavailable", async () => {
   assert.equal(result.kind === "http" && result.reason, "signer_unavailable");
 });
 
-await check("client IP comes from the proxy headers", () => {
-  assert.equal(clientIp(new Headers({ "x-forwarded-for": "70.0.0.1, 10.0.0.1" })), "70.0.0.1");
-  assert.equal(clientIp(new Headers({ "x-real-ip": "70.0.0.2" })), "70.0.0.2");
-  assert.equal(clientIp(new Headers()), "unknown");
+await check("client IP comes only from the one trusted header", () => {
+  const spoofed = new Headers({ "x-forwarded-for": "70.0.0.1, 10.0.0.1", "x-vercel-forwarded-for": "1.2.3.4", "x-real-ip": "1.2.3.5" });
+  assert.equal(clientIp(spoofed, "x-forwarded-for"), "70.0.0.1");
+  assert.equal(clientIp(new Headers({ "x-real-ip": "1.2.3.5" }), "x-forwarded-for"), "unknown");
+  assert.equal(readConfig({}).clientIpHeader, "x-forwarded-for");
+  assert.equal(readConfig({ VERCEL: "1" }).clientIpHeader, "x-vercel-forwarded-for");
+  assert.equal(readConfig({ VERCEL: "1", CLIENT_IP_HEADER: "cf-connecting-ip" }).clientIpHeader, "cf-connecting-ip");
 });
 
-// A caller can send x-forwarded-for themselves; the platform-written headers
-// cannot be forged past the edge. Reading the spoofable one first would let
-// anyone mint a fresh rate-limit bucket per request.
-await check("a platform-written IP header beats a caller-supplied one", () => {
-  const spoofed = new Headers({
-    "x-forwarded-for": "1.2.3.4",
-    "x-vercel-forwarded-for": "70.0.0.3",
-  });
-  assert.equal(clientIp(spoofed), "70.0.0.3");
+const { parseFacilitatorRequest } = await import("../lib/facilitator-http");
+const { publicResource } = await import("../lib/facilitator");
 
-  assert.equal(
-    clientIp(new Headers({ "x-forwarded-for": "1.2.3.4", "cf-connecting-ip": "70.0.0.4" })),
-    "70.0.0.4",
-  );
-  assert.equal(
-    clientIp(new Headers({ "x-forwarded-for": "1.2.3.4", "x-real-ip": "70.0.0.5" })),
-    "70.0.0.5",
-  );
+await check("requests that could hold a source account for long are refused", async () => {
+  const paymentPayload = await signedPayload(owner, MERCHANT_B);
+  const requirements = {
+    scheme: "exact", network: NETWORKS.testnet.caip2, asset: USDC_TESTNET.address, amount: "100000", payTo: MERCHANT_B, maxTimeoutSeconds: 60,
+  };
+  const status = async (change: object, payload: object = paymentPayload) => {
+    const body = JSON.stringify({ paymentPayload: payload, paymentRequirements: { ...requirements, ...change } });
+    const parsed = await parseFacilitatorRequest(new Request("https://f.example/settle", { method: "POST", body }) as never);
+    return "error" in parsed ? parsed.error.status : 200;
+  };
+  for (const ok of [{}, { maxTimeoutSeconds: 10 }, { maxTimeoutSeconds: 300 }, { maxTimeoutSeconds: undefined }]) assert.equal(await status(ok), 200);
+  for (const maxTimeoutSeconds of [0, 9, 301, 100000, 60.5, "60"]) assert.equal(await status({ maxTimeoutSeconds }), 400, String(maxTimeoutSeconds));
+  assert.equal(await status({ payTo: "not an address" }), 400);
+
+  const { passphrase } = NETWORKS.testnet;
+  const original = new Transaction(paymentPayload.payload.transaction, passphrase);
+  const bounded = new TransactionBuilder(new Account(MERCHANT, "1"), { fee: "100", networkPassphrase: passphrase, ledgerbounds: { minLedger: 0, maxLedger: 5 } })
+    .addOperation(Operation.invokeHostFunction(original.operations[0] as never))
+    .setTimeout(60)
+    .build();
+  assert.equal(await status({}, { payload: { transaction: bounded.toXdr() } }), 400, "ledger bounds");
+});
+
+await check("the public log never holds a query string", () => {
+  assert.equal(publicResource("https://api.example/lookup?email=a@b.c&token=x#y"), "https://api.example/lookup");
+  assert.equal(publicResource(`https://api.example/${"a".repeat(900)}`)?.length, 500);
+  assert.equal(publicResource(undefined), null);
+});
+
+await check("only a Neon host is accepted as the database", async () => {
+  const { db } = await import("../lib/db");
+  const before = process.env.DATABASE_URL;
+  for (const host of ["db.provider.example", "neon.tech.evil.example"]) {
+    process.env.DATABASE_URL = `postgres://u:p@${host}/d`;
+    assert.throws(() => db(), /must be a Neon database/);
+  }
+  if (before === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = before;
 });
 
 // Settlement failures land in the payment log, which /api/logs serves publicly.
@@ -465,6 +491,24 @@ await check("bazaar lists an endpoint only when its 402 pays the claimed address
   // Right address, but on a chain we do not serve: not ours to list.
   const base = { ...paymentRequired, accepts: [{ ...paymentRequired.accepts[0]!, network: "eip155:8453" }] };
   assert.equal(bazaar.matchPayTo(base as typeof paymentRequired, MERCHANT).status, "mismatch");
+});
+
+await check("a listing keeps only the offers that pay the verified address", () => {
+  const offer = { scheme: "exact", network: NETWORKS.testnet.caip2, asset: USDC_TESTNET.address, amount: "100000", payTo: MERCHANT };
+  const check = (...accepts: object[]) => bazaar.matchPayTo({ x402Version: 2, accepts } as never, MERCHANT);
+  const mainnet = { ...offer, network: NETWORKS.mainnet.caip2, asset: USDC_MAINNET.address };
+  const result = check({ ...offer, payTo: MERCHANT_B }, offer, mainnet, { ...offer, amount: '1" }] } }); evil(); //' });
+  assert.equal(result.status, "verified");
+  assert.deepEqual(result.paymentRequired?.accepts, [offer, mainnet]);
+  for (const bad of [{ asset: UNKNOWN_ASSET }, { scheme: "upto" }, { amount: "1.5" }]) {
+    assert.equal(check({ ...offer, ...bad }).status, "mismatch", JSON.stringify(bad));
+  }
+});
+
+await check("a website is accepted only on the origin of a verified endpoint", () => {
+  assert.equal(bazaar.provenWebsite("https://acme.example", ["https://acme.example/x402"]), "https://acme.example");
+  assert.equal(bazaar.provenWebsite("https://circle.com", ["https://attacker.example/x402"]), "");
+  assert.equal(bazaar.provenWebsite("https://acme.example", []), "");
 });
 
 await check("bazaar registration input is validated", () => {
