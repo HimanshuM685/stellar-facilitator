@@ -1,0 +1,96 @@
+Tokens on Testnet have no value. This is where you build.
+
+## What each account needs
+
+| | XLM | USDC trustline | USDC |
+| --- | --- | --- | --- |
+| **Payer** | Reserve only | Yes | **Yes** |
+| **Merchant** (`payTo`) | Reserve only | **Yes** | No |
+| **Facilitator** | **Yes**, it pays the fees | No | No |
+
+If you use this hosted instance, the facilitator row is our problem.
+
+## 1. Network details
+
+<div className="not-prose">
+  <div className="glass px-4 py-2">
+    <NetField label="CAIP-2" k="caip2" />
+    <NetField label="Passphrase" k="passphrase" />
+    <NetField label="RPC" k="rpc" />
+    <NetField label="Horizon" k="horizon" />
+    <NetField label="Explorer" k="explorer" />
+    <NetField label="Friendbot (free XLM)" k="friendbot" />
+    <NetField label="Faucet (free USDC)" k="faucet" />
+    <NetField label="USDC contract" k="usdc" />
+    <NetField label="USDC issuer" k="usdcIssuer" />
+  </div>
+</div>
+
+If you see dashes above, the header toggle is on mainnet. Mainnet has no faucets.
+
+## 2. Create the accounts
+
+**From a clone of this repository**, one command does everything except the USDC:
+
+```bash
+pnpm setup-testnet
+```
+
+It generates facilitator, channel, payer and merchant keys into the git-ignored `.env.local`, funds them with Friendbot, adds the trustlines, and prints the addresses. It never prints a secret key, and it is safe to run again.
+
+**By hand**, ask Friendbot to create an account with free XLM:
+
+```bash
+curl "https://friendbot.stellar.org?addr=GYOUR_ADDRESS"
+```
+
+Then add a USDC trustline, from a wallet or with [this snippet](/docs/quickstart-merchant#1-make-sure-your-account-can-receive-usdc). Do it for both the payer and the merchant.
+
+## 3. Get Testnet USDC
+
+Open the [Circle faucet](https://faucet.circle.com), choose **Stellar**, and paste the payer's address. Add the trustline first, or the transfer has nowhere to land.
+
+Check what arrived:
+
+```bash
+curl -s https://horizon-testnet.stellar.org/accounts/GYOUR_ADDRESS | jq '.balances'
+```
+
+There are other assets called USDC on Testnet, because anyone can issue one. The one that works here has the issuer shown above.
+
+## 4. Run the whole loop
+
+<NetCode lang="bash">
+{`# Terminal 1: your merchant server from the merchant guide
+npx tsx server.ts
+
+# Terminal 2: an unpaid request shows the terms
+curl -i http://localhost:3000/api/report
+
+# Terminal 3: an agent pays it
+npx tsx agent.ts`}
+</NetCode>
+
+Then prove it to yourself on the explorer. Open the settlement hash and check three things:
+
+1. The USDC transfer goes **payer to merchant**, not through us.
+2. The transaction's source account is **ours**, and so is the account that paid the fee.
+3. The payer's XLM balance is exactly what it was.
+
+The [test page](/test) shows the same thing in a browser, with a wallet.
+
+## 5. Check our Testnet status
+
+<NetCode lang="bash">
+{`curl -s {{facilitatorUrl}}/health | jq '.networks[] | select(.network=="testnet")'`}
+</NetCode>
+
+## After a Testnet reset
+
+Testnet is wiped on a published schedule. Accounts, trustlines and balances disappear; your keys still work, but they point at accounts that no longer exist. `/health` reports `The signer account does not exist on this network`.
+
+Run `pnpm setup-testnet` again. It keeps your existing keys and recreates the accounts and trustlines. Then get USDC from the faucet again.
+
+## Ready for real money
+
+[Mainnet setup](/docs/quickstart-mainnet).

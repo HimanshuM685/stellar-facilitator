@@ -1,0 +1,63 @@
+**USDC is the only asset served**, on both networks. We pay fees in XLM; the payment itself is always USDC.
+
+| Network | Contract (`accepts.asset`) | Issuer (for the trustline) | Decimals |
+| --- | --- | --- | --- |
+| Mainnet | `CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75` | `GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN` | 7 |
+| Testnet | `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA` | `GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5` | 7 |
+
+Fetch the same list from [/assets](/assets).
+
+Assets are **allowlisted**, not auto-detected. A relayer that sponsors any token it is handed is a free fee faucet for whoever notices first.
+
+## One asset, two addresses
+
+USDC on Stellar is a *classic* asset: a code, `USDC`, plus the account that issues it. Smart contracts reach it through a **Stellar Asset Contract**, whose address is computed from the code, the issuer and the network. They are two ways into the same balance, not a wrapped copy.
+
+| | Looks like | Used for |
+| --- | --- | --- |
+| Contract | `C…` | `accepts.asset`, the call the payer signs |
+| Issuer | `G…` | adding a trustline, reading balances in Horizon |
+
+Because the contract address is computed, nobody can swap in a lookalike. `pnpm verify-assets` recomputes it from Circle's issuer and then reads the symbol and decimals from the live contract.
+
+> **Anyone can issue an asset called USDC.** The code proves nothing; the issuer does. Check it before you add a trustline.
+
+## Trustlines
+
+An account holds a token only after opting in, by adding a trustline to its issuer. For an x402 payment that means:
+
+- **The merchant's `G…` account needs a USDC trustline**, or every payment to it fails.
+- The payer has one already if they hold USDC.
+- A contract address (`C…`) does not need one.
+
+A trustline locks 0.5 XLM of the account's own reserve and is separate on each network. The [merchant guide](/docs/quickstart-merchant#1-make-sure-your-account-can-receive-usdc) has the code.
+
+A missing trustline shows up as `TrustlineMissingError` in the payer's client, or as `invalid_exact_stellar_payload_simulation_failed` from `/verify`.
+
+## Decimals
+
+USDC has **7 decimals on Stellar** and 6 on most other chains.
+
+| USDC | Base units |
+| --- | --- |
+| 1 | `10000000` |
+| 0.01 (our minimum) | `100000` |
+| 0.0000001 (smallest unit) | `1` |
+
+Code ported from an EVM chain is off by a factor of ten. `"10000"` is 0.01 USDC there and 0.001 here, which we refuse as `amount_below_minimum`. XLM also has 7 decimals; its smallest unit is called a stroop.
+
+## What we do not serve
+
+**XLM as a payment.** It has the same kind of contract and could work, but x402 prices are in dollars, and this facilitator serves one asset deliberately.
+
+**EURC and other tokens.** Any token with a standard [SEP-41](https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0041.md) `transfer` can work with the x402 scheme. If you need one, [run your own instance](/docs/self-host).
+
+## Adding an asset
+
+In your own instance, add it to `lib/networks.ts` and run:
+
+```bash
+pnpm verify-assets
+```
+
+It fails if the contract address does not belong to the issuer you wrote down, or if the symbol or decimals differ. That check covers classic assets. A token with no classic issuer needs a different one. The totals on the front page and in `/api/stats` also assume USDC, so adjust those too.

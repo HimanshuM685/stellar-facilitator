@@ -1,0 +1,341 @@
+`/verify`, `/settle` and `/supported` are the x402 v2 facilitator interface, so any `@x402/*` client works against them unmodified. `/discovery/*` is the official Bazaar extension. `/assets`, `/health` and `/api/*` are ours.
+
+Base URL: <NetVal k="facilitatorUrl" />
+
+Both networks are served from this one URL, because x402 carries the network inside the payment.
+
+## POST /verify
+
+Checks a payment without broadcasting anything. Costs no fee.
+
+**Request.** This is what `HTTPFacilitatorClient` from `@x402/core` sends; you do not build it yourself when using the x402 middleware.
+
+<NetCode lang="json">
+{`{
+  "x402Version": 2,
+  "paymentPayload": {
+    "x402Version": 2,
+    "resource": { "url": "https://api.example.com/report" },
+    "accepted": { "...": "the PaymentRequirements this payload satisfies" },
+    "payload": {
+      "transaction": "AAAAAg... (base64 transaction envelope with the signed authorization entry)"
+    }
+  },
+  "paymentRequirements": {
+    "scheme": "exact",
+    "network": "{{caip2}}",
+    "asset": "{{usdc}}",
+    "amount": "100000",
+    "payTo": "G...",
+    "maxTimeoutSeconds": 60,
+    "extra": { "areFeesSponsored": true }
+  }
+}`}
+</NetCode>
+
+`paymentRequirements` may be omitted, in which case `paymentPayload.accepted` is used.
+
+**Response**
+
+```json
+{ "isValid": true, "payer": "G..." }
+```
+
+```json
+{ "isValid": false, "invalidReason": "invalid_exact_stellar_payload_simulation_failed", "payer": "G..." }
+```
+
+## POST /settle
+
+Submits the payment on-chain and pays the XLM fee. Same request body as `/verify`.
+
+**Response**
+
+<NetCode lang="json">
+{`{
+  "success": true,
+  "transaction": "3f1c... (64 hex characters)",
+  "network": "{{caip2}}",
+  "payer": "G..."
+}`}
+</NetCode>
+
+<NetCode lang="json">
+{`{
+  "success": false,
+  "errorReason": "settle_exact_stellar_transaction_failed",
+  "transaction": "3f1c...",
+  "network": "{{caip2}}",
+  "payer": "G..."
+}`}
+</NetCode>
+
+> **A failure with a non-empty `transaction` was broadcast.** Either it failed on-chain, or we stopped waiting before a ledger included it. In the second case it may still succeed, so look the hash up before treating the payment as failed.
+
+A request can wait up to 20 seconds for a free account and then for a ledger to close. Give your HTTP client a timeout of at least 60 seconds.
+
+## GET /supported
+
+<NetCode lang="json">
+{`{
+  "kinds": [
+    { "x402Version": 2, "scheme": "exact", "network": "stellar:testnet", "extra": { "areFeesSponsored": true } },
+    { "x402Version": 2, "scheme": "exact", "network": "stellar:pubnet", "extra": { "areFeesSponsored": true } }
+  ],
+  "extensions": ["bazaar"],
+  "signers": {
+    "stellar:*": ["G..."],
+    "stellar:testnet": ["G..."],
+    "stellar:pubnet": ["G..."]
+  }
+}`}
+</NetCode>
+
+`signers` lists every account of ours that signs settlement transactions: the channel accounts, if any, and the one that pays the fees. `/health` names the fee payer.
+
+Mainnet appears here even when its settlement is switched off, so that your server starts up against it and `/verify` works. [/health](#get-health) tells you which.
+
+## GET /assets
+
+Not part of x402. The allowlisted assets, for anyone who would rather write `accepts` out by hand than use `price: "$0.01"`.
+
+<NetCode lang="json">
+{`{
+  "networks": [
+    {
+      "network": "{{network}}",
+      "caip2": "{{caip2}}",
+      "name": "{{networkName}}",
+      "passphrase": "{{passphrase}}",
+      "explorer": "{{explorer}}",
+      "assets": [
+        {
+          "symbol": "USDC",
+          "label": "USD Coin",
+          "address": "{{usdc}}",
+          "issuer": "{{usdcIssuer}}",
+          "decimals": 7,
+          "extra": { "areFeesSponsored": true }
+        }
+      ]
+    }
+  ]
+}`}
+</NetCode>
+
+`address` goes into `accepts.asset`. `issuer` is what an account needs a trustline to.
+
+## GET /health
+
+Per-network state. Returns `200` when healthy and `503` when degraded, so it works as an uptime check.
+
+```json
+{
+  "status": "ok",
+  "signer": "G...",
+  "db": "ok",
+  "networks": [
+    {
+      "network": "testnet",
+      "caip2": "stellar:testnet",
+      "status": "ok",
+      "ledger": 1234567,
+      "spendableXlm": "9998.9",
+      "parallelSettles": 3,
+      "minSettlesLeft": 1999780
+    },
+    {
+      "network": "mainnet",
+      "caip2": "stellar:pubnet",
+      "status": "disabled",
+      "detail": "MAINNET_ENABLED is not true; /verify still works."
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `signer` | The account that pays every fee |
+| `status` | `ok`, `degraded` (RPC unreachable, an account missing, or too little XLM) or `disabled` (mainnet settlement switched off) |
+| `detail` | Why, when the status is not `ok` |
+| `spendableXlm` | What the fee payer can spend. Its account reserve is already subtracted. |
+| `parallelSettles` | How many settlements can run at the same time |
+| `minSettlesLeft` | `spendableXlm` divided by the fee ceiling. The real number is higher, because normal fees are below the ceiling. |
+| `db` | The payment log's database. Settlement works without it, so it does not affect `status`. |
+
+A `disabled` network does not make the service `degraded`: mainnet being off is a configuration, not an outage.
+
+## GET /api/logs
+
+Powers the [transaction log](/logs).
+
+<NetCode lang="bash">
+{`curl -s '{{facilitatorUrl}}/api/logs?network={{network}}&limit=20' | jq '.rows[0]'`}
+</NetCode>
+
+| Parameter | Default | Notes |
+| --- | --- | --- |
+| `network` | `testnet` | `testnet` or `mainnet` |
+| `limit` | `50` | capped at 200 |
+| `before` | none | Opaque cursor; pass `nextBefore` from the previous page |
+| `address` | none | Matches either role, payer or merchant |
+| `payer` | none | Exact match, **case-sensitive** |
+| `payTo` | none | Exact match, **case-sensitive** |
+
+`fee_stroops` is the fee the network actually charged for that transaction.
+
+## GET /discovery/resources
+
+The x402 Bazaar catalog, in the official shape read by `withBazaar(client).extensions.bazaar.listResources()`. Only endpoints whose live `402` we verified pay the listed address. See [the Bazaar guide](/docs/bazaar).
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `network` | none | CAIP-2, `stellar:testnet` or `stellar:pubnet` |
+| `payTo` | none | one merchant's endpoints |
+| `type` | none | `http` (the only type listed) |
+| `limit` | `20` | up to 100 |
+| `offset` | `0` | |
+
+```json
+{
+  "x402Version": 2,
+  "items": [
+    {
+      "resource": "https://acme.example/x402/top-up",
+      "type": "http",
+      "x402Version": 2,
+      "accepts": [{ "scheme": "exact", "network": "stellar:testnet", "asset": "C...", "amount": "100000", "payTo": "G..." }],
+      "lastUpdated": "2026-11-06T09:12:44.120Z",
+      "serviceName": "Acme",
+      "description": "Top up a prepaid account by 0.01 USDC",
+      "tags": ["payments", "prepaid"],
+      "iconUrl": "https://acme.example/icon.png",
+      "extensions": { "bazaar": { "info": { "input": { "…": "…" }, "output": { "…": "…" } }, "schema": { "…": "…" } } }
+    }
+  ],
+  "pagination": { "limit": 20, "offset": 0, "total": 1 }
+}
+```
+
+## GET /discovery/search
+
+`?query=` text search over the same verified catalog (name, description, URL, tags). Returns `{ x402Version, resources, partialResults }`.
+
+## POST /discovery/register
+
+A merchant declares its pay-to address and x402 endpoints, signed by the `payTo` key. Body, message format and response: see [registering](/docs/bazaar#2-register-up-front-optional).
+
+| Status | When |
+| --- | --- |
+| `200` | Checked. `listed` says how many endpoints made it; `endpoints[].status` says why for the rest |
+| `400` | Malformed body: bad `payTo`, a contract address as `payTo`, no endpoints, more than 25, a verb other than `GET` or `POST`, or a signature that is not base64 |
+| `401` | The signature was not produced by `payTo`, or `issuedAt` is outside the 10-minute window |
+| `429` | Rate limited per IP; carries `Retry-After` |
+| `503` | The catalog database is unreachable |
+
+## GET /api/bazaar
+
+Merchant cards behind the [Bazaar](/bazaar) page: one per pay-to address with at least one verified endpoint, up to 200, most-paid first. `?network=testnet|mainnet` filters by network.
+
+```json
+{
+  "merchants": [
+    {
+      "payTo": "G...",
+      "name": "Acme",
+      "website": "https://acme.example",
+      "iconUrl": "https://acme.example/icon.png",
+      "networks": ["stellar:testnet"],
+      "endpointCount": 3,
+      "settleCount": 41,
+      "lastVerifiedAt": "2026-11-06T09:12:44.120Z"
+    }
+  ]
+}
+```
+
+## GET /api/bazaar/:payTo
+
+One merchant and its verified endpoints, up to 100, most-paid first. Each endpoint has the same fields as a `/discovery/resources` item, plus `method`, `settleCount` and `verifiedAt`. The address is case-sensitive.
+
+| Status | When |
+| --- | --- |
+| `200` | Merchant found |
+| `400` | `:payTo` is not a Stellar address |
+| `404` | The address has no verified endpoints |
+| `503` | The catalog database is unreachable |
+
+## GET /api/stats
+
+Settlement totals per network, computed live from the log. `?range=` takes `24h`, `7d`, `30d` or `all` (the default).
+
+```json
+{
+  "network": "testnet",
+  "current": {
+    "settled": 412,
+    "failed": 3,
+    "onchainTxs": 414,
+    "volume": "4.12",
+    "feesSponsoredXlm": "0.4849",
+    "uniquePayers": 37,
+    "uniqueMerchants": 5,
+    "avgSettleMs": 5400
+  },
+  "previous": { "...": "same shape, or null when range is all" },
+  "lastSettledAt": "2026-11-06T09:12:44.120Z"
+}
+```
+
+`onchainTxs` counts every transaction that reached the chain, including failed ones. `volume` is in USDC and `feesSponsoredXlm` in XLM, so the two cannot be compared without a price.
+
+## Error codes
+
+Verdicts about a payment come back with `200` and `isValid: false` or `success: false`.
+
+**From this service**
+
+| Reason | Meaning |
+| --- | --- |
+| `unsupported_scheme` | Only `exact` is implemented |
+| `unsupported_asset` | Token not allowlisted on that network |
+| `invalid_amount` | `amount` was not a positive integer string |
+| `amount_below_minimum` | Under 0.01 USDC |
+| `duplicate_settlement` | This authorization is being settled, or was in the last minute |
+
+**From `@x402/stellar`, on verify**
+
+| Reason | Meaning |
+| --- | --- |
+| `invalid_exact_stellar_payload_simulation_failed` | The transfer would fail: no trustline, too little USDC, bad signature, expired, or already used |
+| `invalid_exact_stellar_payload_wrong_amount`, `…_wrong_recipient`, `…_wrong_asset` | The signed call does not match the merchant's terms |
+| `invalid_exact_stellar_payload_missing_payer_signature` | The authorization entry is not signed |
+| `invalid_exact_stellar_signature_expiration_too_far` | It lives longer than `maxTimeoutSeconds` allows |
+| `invalid_exact_stellar_payload_fee_exceeds_maximum` | Settling it would cost more than our fee ceiling |
+| `invalid_exact_stellar_payload_malformed` | Not a readable transaction |
+| `network_mismatch`, `invalid_network` | The payload and the requirements name different networks |
+| `unexpected_verify_error` | Usually an RPC failure. Retry. |
+
+**From `@x402/stellar`, on settle**
+
+| Reason | Meaning |
+| --- | --- |
+| `settle_exact_stellar_transaction_submission_retryable` | The network asked us to try later. Nothing was included; retry the same payment. |
+| `settle_exact_stellar_transaction_submission_failed` | The network refused the transaction |
+| `settle_exact_stellar_transaction_failed` | It failed on-chain, or was not confirmed in time. Check `transaction`. |
+| `unexpected_settle_error` | Usually an RPC failure. If `transaction` is not empty, check it before retrying. |
+
+**Operational refusals** use HTTP status codes, because they are about us rather than the payment:
+
+| Status | `error` | Meaning |
+| --- | --- | --- |
+| `400` | `bad_request` | Malformed body |
+| `400` | `unsupported_network` | Network not served |
+| `429` | `rate_limited` | Over a per-IP, per-payer, per-merchant or global limit |
+| `503` | `settle_busy` | Every settlement account was occupied. `Retry-After: 5`. |
+| `503` | `mainnet_disabled` | Mainnet settlement is off. `Retry-After: 3600`. |
+| `503` | `signer_balance_low` | Our XLM is below the operating floor. `Retry-After: 300`. |
+| `503` | `signer_unavailable` | Signer key or RPC unavailable. `Retry-After: 30`. |
+
+Nothing is ever broadcast on a `429` or `503`.

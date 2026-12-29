@@ -1,0 +1,62 @@
+Mainnet is `stellar:pubnet`. It moves real USDC, so check a few things first.
+
+## Will this instance settle?
+
+Mainnet settlement is behind a switch, `MAINNET_ENABLED`, that ships **off**:
+
+<NetCode lang="bash">
+{`curl -s {{facilitatorUrl}}/health | jq '.networks[] | select(.network=="mainnet")'`}
+</NetCode>
+
+- `status: "disabled"`: `/verify` works, `/settle` returns `503 mainnet_disabled`.
+- `status: "ok"`: settlement is live. `spendableXlm` and `minSettlesLeft` tell you how much runway the fee account has.
+- `status: "degraded"`: the RPC is unreachable, an account is missing, or the fee account is below its floor. See [limits](/docs/limits).
+
+If you need mainnet reliably on, with your own accounts and your own limits, [run your own instance](/docs/self-host).
+
+## Network details
+
+<div className="not-prose">
+  <div className="glass px-4 py-2">
+    <NetField label="CAIP-2" k="caip2" />
+    <NetField label="Passphrase" k="passphrase" />
+    <NetField label="RPC" k="rpc" />
+    <NetField label="Horizon" k="horizon" />
+    <NetField label="Explorer" k="explorer" />
+    <NetField label="USDC contract" k="usdc" />
+    <NetField label="USDC issuer" k="usdcIssuer" />
+  </div>
+</div>
+
+Set the header toggle to mainnet if these show Testnet values.
+
+## Merchant checklist
+
+1. **Add a USDC trustline to your mainnet `payTo` account.** The one you added on Testnet does not carry over. Without it every payment fails.
+2. **Check the issuer.** Anyone can issue an asset named USDC. Circle's mainnet issuer is `GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN`.
+3. **Change the network** to `stellar:pubnet`. With `price: "$0.01"` that is all. If you wrote the asset address out by hand, change it as well.
+
+```ts
+accepts: {
+  scheme: "exact",
+  network: "stellar:pubnet", // was stellar:testnet
+  payTo: "GYOUR_MERCHANT_ADDRESS",
+  price: "$0.01",
+}
+```
+
+## Payer checklist
+
+1. **Pass an RPC URL.** The SDK has no default for mainnet, and building a payment without one throws. See [pay for an endpoint](/docs/quickstart-agent#2-wrap-fetch).
+2. **Fund the account** with the XLM reserve, a trustline and USDC. Exchanges and wallets that support USDC on Stellar can send it directly.
+3. **Set a spend cap** you would be comfortable losing.
+
+## Running your own on mainnet
+
+1. **Fund the fee account with XLM and watch it.** Below `MIN_SIGNER_BALANCE_XLM`, `/settle` refuses cleanly instead of broadcasting.
+2. **Fund the channel accounts too**, if you use them. They pay no fees, but each has to exist, which takes the 1 XLM reserve.
+3. **Use a paid RPC provider.** The default public endpoint is fine for trying things out and gives you no guarantees.
+4. **Run `pnpm verify-assets`.** It proves the registry's USDC address against the live network.
+5. **Do one small payment** with `pnpm smoke --network=mainnet` before you point customers at it. It spends real USDC.
+
+Then [self-host](/docs/self-host) has the rest.

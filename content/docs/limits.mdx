@@ -1,0 +1,58 @@
+This is a free public service that pays fees out of its own account, so it has to have limits. They exist to stop one caller draining the account everyone shares, not to meter you.
+
+Nothing is ever broadcast when a limit refuses a request, so a `429` or `503` costs you nothing but a retry. The numbers below are the defaults.
+
+## Rate limits
+
+Counted per 60-second window.
+
+| Scope | Default | Why |
+| --- | --- | --- |
+| Per client IP | 120 / min | Blunt instrument against a loop |
+| Per payer address | 30 / min | One agent cannot crowd out the rest |
+| Per `payTo` (merchant) | 120 / min | One merchant cannot either |
+| Facilitator-wide | 1200 / min | Bounds our RPC traffic |
+
+`/verify` and `/settle` both count, so a normal payment uses two. A refusal is `429` with a `Retry-After` header in seconds.
+
+## Settlement throughput
+
+A source account can carry one settlement at a time, and each takes about one ledger, or five seconds. With one account that is roughly ten settlements a minute; every channel account adds the same again. `parallelSettles` in [/health](/health) says how many run at once.
+
+When all of them are busy, requests wait up to 20 seconds and then get `503 settle_busy` with `Retry-After: 5`. Retry the same payment, as long as its authorization is still valid. This limit is usually reached before the rate limits are.
+
+## Minimum payment
+
+**0.01 USDC**, which is `amount: "100000"` at seven decimals. Payments under it are rejected with `amount_below_minimum`. Each settlement costs us a fee whatever its size, and this keeps the service from being used to send dust.
+
+There is no maximum. The amount is in the payer's signature, so it is bounded by what they chose to sign.
+
+## Fee ceiling
+
+We refuse a payment whose settlement would cost more than **50,000 stroops (0.005 XLM)**, with `invalid_exact_stellar_payload_fee_exceeds_maximum`. A normal USDC transfer simulates at around 17,000 and is charged less. A single request therefore cannot cost us an unbounded amount.
+
+## Low-balance refusal
+
+There is no daily fee budget. When the fee account's spendable XLM drops below the floor (1 XLM by default), `/settle` returns `503 signer_balance_low` and `/health` reports `degraded`.
+
+<NetCode lang="bash">
+{`curl -s {{facilitatorUrl}}/health | jq '.networks[] | {network, status, spendableXlm, parallelSettles, minSettlesLeft}'`}
+</NetCode>
+
+## Mainnet kill switch
+
+Mainnet settlement ships switched off. While it is off:
+
+- `/verify` keeps working
+- `/settle` returns `503 mainnet_disabled`
+- `/health` reports that network as `disabled`
+
+Testnet is unaffected.
+
+## What is not limited
+
+`/supported`, `/assets`, `/health` and the log endpoints are not rate limited.
+
+## If the limits do not fit
+
+They are all environment variables on a service you can run yourself. [Self-host](/docs/self-host): same code, your accounts. Your merchant config changes by exactly one URL.

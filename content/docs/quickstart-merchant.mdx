@@ -1,0 +1,220 @@
+You have an endpoint. You want it to cost 0.01 USDC per call, settled on Stellar, with the payer never spending XLM.
+
+You use the **standard x402 packages, unmodified**. Nothing here is specific to us except one URL: you point the official `HTTPFacilitatorClient` at this facilitator.
+
+You are reading the <NetVal k="networkName" mono={false} /> version of this page, so the snippets already carry that network's values.
+
+## 1. Make sure your account can receive USDC
+
+This is the step people miss. A Stellar account (`G…`) can only hold a token it has a **trustline** to. Until your `payTo` account trusts USDC, every payment to it fails, and there is nothing the payer or we can do about it.
+
+Most wallets do this with an "Add asset" button. To do it in code:
+
+<NetCode filename="trust-usdc.ts">
+{`import { Asset, Keypair, Operation, rpc, TransactionBuilder } from "@stellar/stellar-sdk";
+
+const server = new rpc.Server("{{rpc}}");
+const merchant = Keypair.fromSecret(process.env.MERCHANT_SECRET_KEY!);
+const usdc = new Asset("USDC", "{{usdcIssuer}}");
+
+const tx = new TransactionBuilder(await server.getAccount(merchant.publicKey()), {
+  fee: "1000",
+  networkPassphrase: "{{passphrase}}",
+})
+  .addOperation(Operation.changeTrust({ asset: usdc }))
+  .setTimeout(60)
+  .build();
+
+tx.sign(merchant);
+const { hash } = await server.sendTransaction(tx);
+console.log((await server.pollTransaction(hash)).status); // SUCCESS`}
+</NetCode>
+
+It is a one-time step. It costs a normal transaction fee and locks 0.5 XLM of reserve in your account, which you get back if you remove the trustline. A contract address (`C…`) as `payTo` needs no trustline.
+
+## 2. Install
+
+<NetCode lang="bash">
+{`npm install @x402/core @x402/stellar @x402/express`}
+</NetCode>
+
+Use `@x402/hono` or `@x402/next` instead of `@x402/express` for those frameworks.
+
+## 3. Price the route (Express)
+
+<NetCode filename="server.ts">
+{`import express from "express";
+import { paymentMiddleware, x402ResourceServer } from "@x402/express";
+import { HTTPFacilitatorClient } from "@x402/core/server";
+import { ExactStellarScheme } from "@x402/stellar/exact/server";
+
+const app = express();
+
+const facilitatorClient = new HTTPFacilitatorClient({ url: "{{facilitatorUrl}}" });
+const resourceServer = new x402ResourceServer(facilitatorClient)
+  .register("{{caip2}}", new ExactStellarScheme());
+
+app.use(
+  paymentMiddleware(
+    {
+      "GET /api/report": {
+        accepts: {
+          scheme: "exact",
+          network: "{{caip2}}",
+          payTo: "GYOUR_MERCHANT_ADDRESS",
+          price: "$0.01",
+          maxTimeoutSeconds: 60,
+        },
+        description: "One generated report",
+      },
+    },
+    resourceServer,
+  ),
+);
+
+app.get("/api/report", (_req, res) => {
+  res.json({ report: "the paid content" });
+});
+
+app.listen(3000);`}
+</NetCode>
+
+That is the whole integration. Unpaid requests get a `402` with your terms in the `PAYMENT-REQUIRED` header. Paid requests carry a `PAYMENT-SIGNATURE` header, reach your handler, and are settled after it returns a success. The response carries the transaction in `PAYMENT-RESPONSE`.
+
+On startup the middleware calls our `/supported` to confirm the network is served. If the facilitator URL is wrong you find out then, not on the first paid request.
+
+## The explicit price form
+
+`price: "$0.01"` resolves to USDC. If you would rather spell it out:
+
+<NetCode lang="ts">
+{`price: {
+  asset: "{{usdc}}", // USDC contract
+  amount: "100000",  // 0.01 USDC
+},`}
+</NetCode>
+
+| Field | What it is | Getting it wrong |
+| --- | --- | --- |
+| `asset` | The USDC **contract** address, `C…` | Anything else is refused as `unsupported_asset`. The issuer's `G…` address does not go here. |
+| `amount` | Base units, **7 decimals** | USDC has 6 decimals on most other chains. Copy `"10000"` from an EVM example and you charge 0.001, which is under our minimum. |
+
+`extra: { areFeesSponsored: true }` is added by the server scheme, and tells the client that a facilitator pays the fee. You do not set it yourself.
+
+## Hono
+
+Same resource server, same route config; only the import changes.
+
+<NetCode filename="server.ts">
+{`import { Hono } from "hono";
+import { serve } from "@hono/node-server";
+import { paymentMiddleware, x402ResourceServer } from "@x402/hono";
+import { HTTPFacilitatorClient } from "@x402/core/server";
+import { ExactStellarScheme } from "@x402/stellar/exact/server";
+
+const app = new Hono();
+
+const resourceServer = new x402ResourceServer(
+  new HTTPFacilitatorClient({ url: "{{facilitatorUrl}}" }),
+).register("{{caip2}}", new ExactStellarScheme());
+
+app.use(
+  paymentMiddleware(
+    {
+      "GET /api/report": {
+        accepts: {
+          scheme: "exact",
+          network: "{{caip2}}",
+          payTo: "GYOUR_MERCHANT_ADDRESS",
+          price: "$0.01",
+        },
+        description: "One generated report",
+      },
+    },
+    resourceServer,
+  ),
+);
+
+app.get("/api/report", (c) => c.json({ report: "the paid content" }));
+
+serve({ fetch: app.fetch, port: 3000 });`}
+</NetCode>
+
+## Next.js
+
+API routes use `withX402`. It settles only after your handler returns a status below 400, so a request that fails inside your code does not charge the customer.
+
+<NetCode filename="app/api/report/route.ts">
+{`import { NextRequest, NextResponse } from "next/server";
+import { withX402, x402ResourceServer } from "@x402/next";
+import { HTTPFacilitatorClient } from "@x402/core/server";
+import { ExactStellarScheme } from "@x402/stellar/exact/server";
+
+const server = new x402ResourceServer(
+  new HTTPFacilitatorClient({ url: "{{facilitatorUrl}}" }),
+).register("{{caip2}}", new ExactStellarScheme());
+
+const handler = async (_: NextRequest) => {
+  return NextResponse.json({ report: "the paid content" });
+};
+
+export const GET = withX402(
+  handler,
+  {
+    accepts: {
+      scheme: "exact",
+      network: "{{caip2}}",
+      payTo: "GYOUR_MERCHANT_ADDRESS",
+      price: "$0.01",
+    },
+    description: "One generated report",
+  },
+  server,
+);`}
+</NetCode>
+
+## Using other chains alongside Stellar
+
+Keep your existing facilitator for the chains it serves and add ours for Stellar. `x402ResourceServer` takes an array of facilitator clients and routes each payment to the first one that advertises its network.
+
+<NetCode filename="server.ts">
+{`import { x402ResourceServer } from "@x402/express";
+import { HTTPFacilitatorClient } from "@x402/core/server";
+import { ExactStellarScheme } from "@x402/stellar/exact/server";
+import { ExactEvmScheme } from "@x402/evm/exact/server";
+
+const resourceServer = new x402ResourceServer([
+  new HTTPFacilitatorClient({ url: "{{facilitatorUrl}}" }),           // Stellar
+  new HTTPFacilitatorClient({ url: "https://x402.org/facilitator" }), // Base Sepolia, etc.
+])
+  .register("{{caip2}}", new ExactStellarScheme())
+  .register("eip155:84532", new ExactEvmScheme());
+
+// In the route, offer both and let the payer choose:
+const accepts = [
+  { scheme: "exact", network: "{{caip2}}", payTo: "GYOUR_MERCHANT_ADDRESS", price: "$0.01" },
+  { scheme: "exact", network: "eip155:84532", payTo: "0xYourMerchantAddress", price: "$0.01" },
+];`}
+</NetCode>
+
+Put ours first if more than one facilitator in the list serves Stellar.
+
+## Verify it works
+
+<NetCode lang="bash">
+{`curl -i http://localhost:3000/api/report`}
+</NetCode>
+
+You want a `402` and a `PAYMENT-REQUIRED` header. Base64-decode it and check `asset`, `amount` and `payTo`. Then point an agent at it: [pay for an endpoint](/docs/quickstart-agent).
+
+## Get discovered
+
+Add a name, icon, tags and input/output docs to your route and you are listed in the [Bazaar](/bazaar), where agents look for APIs to pay. See [List your API in the Bazaar](/docs/bazaar).
+
+## Things to get right before production
+
+- **`payTo` is where the money lands**, and it needs a USDC trustline on the network you use. Testnet and mainnet trustlines are separate.
+- **Never change the case of an address.** Stellar addresses are upper-case base32 with a checksum. Code ported from an EVM chain often lower-cases addresses, which here produces something that is not an address at all.
+- **Give your handler room.** The authorization expires roughly `maxTimeoutSeconds` after it was signed, and settlement happens *after* your handler returns. If your handler can take 40 seconds, 60 is too tight.
+- **Charge at least 0.01 USDC.** We do not sponsor smaller payments. See [limits](/docs/limits).
+- **Handle a 402 that stays 402.** Settlement can fail after a valid verification. Treat it as a retryable failure, not a successful sale.

@@ -1,0 +1,40 @@
+This is an [x402](https://docs.x402.org) v2 facilitator for [Stellar](https://developers.stellar.org). It lets your HTTP endpoint charge per request in USDC, and it pays the network fee so your customer does not have to.
+
+Concretely: a payer who holds USDC can pay your API without spending any XLM. They sign one authorization, offline. We put it on-chain and pay the fee from our own account.
+
+## The one-paragraph version
+
+Your endpoint answers an unpaid request with `402 Payment Required` and the terms. The payer signs a Soroban **authorization entry** for `transfer(from, to, amount)` on the USDC contract. That is a signature, not a transaction, so it costs nothing to produce. Your server hands it to this facilitator, which checks it, builds a transaction around it with its own source account, and submits that transaction. The USDC moves **directly from payer to you**. We never hold it.
+
+## What you get
+
+- **Both networks from one URL.** Stellar mainnet (`stellar:pubnet`) and Testnet (`stellar:testnet`). x402 carries the network inside the payment, so there is no second endpoint to configure. The toggle in the header switches which network these docs describe.
+- **Circle's USDC on both.** The contract addresses are derived from Circle's issuer and checked against the live chain. See [supported assets](/docs/supported-assets).
+- **Parallel settlement.** A Stellar account can only send one transaction at a time without sequence collisions, so this facilitator queues settlements and can spread them over channel accounts. See [how it works](/docs/how-it-works#one-sequence-number-per-account).
+- **A public log.** Every settlement, with its explorer link and the XLM we spent on it: [transaction log](/logs).
+- **Standard clients.** `@x402/express`, `@x402/hono`, `@x402/next` and `@x402/fetch` work unmodified, with `@x402/stellar` for the chain.
+
+## Check it is up
+
+<NetCode lang="bash">
+{`curl -s {{facilitatorUrl}}/supported | jq
+curl -s {{facilitatorUrl}}/assets   | jq
+curl -s {{facilitatorUrl}}/health   | jq`}
+</NetCode>
+
+`/supported` tells you which networks are served and which accounts sign our transactions. `/assets` gives you the exact values for your route config.
+
+## Where to go next
+
+- Never seen x402 before: [what is x402](/docs/what-is-x402)
+- You have an API and want to charge for it: [charge for an endpoint](/docs/quickstart-merchant)
+- You have an agent that needs to pay: [pay for an endpoint](/docs/quickstart-agent)
+- You want to know exactly what we can do with a signature: [how it works](/docs/how-it-works)
+
+## Honest limitations
+
+- The `exact` scheme only, in USDC only. A relayer that sponsors any token it is handed is a free fee faucet for spam.
+- **The merchant's account needs a USDC trustline** before it can be paid. This is a Stellar rule, not ours. See [trustlines](/docs/supported-assets#trustlines).
+- Mainnet settlement ships switched off and has to be deliberately enabled. See [limits](/docs/limits).
+- Rate-limit counters and the settlement queue live in process memory, so they assume a single instance.
+- Futurenet is not served, because `@x402/stellar` does not support it.

@@ -1,0 +1,113 @@
+You have a script or an agent that needs to call a paid endpoint. It holds USDC. It never pays a network fee: it signs, we send.
+
+You are reading the <NetVal k="networkName" mono={false} /> version of this page.
+
+## 1. Install
+
+<NetCode lang="bash">
+{`npm install @x402/fetch @x402/stellar`}
+</NetCode>
+
+## 2. Wrap fetch
+
+<NetCode filename="agent.ts">
+{`import { wrapFetchWithPaymentFromConfig, decodePaymentResponseHeader } from "@x402/fetch";
+import { createEd25519Signer } from "@x402/stellar";
+import { ExactStellarScheme } from "@x402/stellar/exact/client";
+
+// A Stellar secret key: 56 characters starting with S.
+const signer = createEd25519Signer(process.env.AGENT_SECRET_KEY!, "{{caip2}}");
+
+const fetchWithPayment = wrapFetchWithPaymentFromConfig(fetch, {
+  schemes: [{ network: "{{caip2}}", client: new ExactStellarScheme(signer, { url: "{{rpc}}" }) }],
+  spendControls: {
+    allowedAssets: [
+      { network: "{{caip2}}", asset: "{{usdc}}", maxAmountPerPayment: "500000" }, // 0.05 USDC
+    ],
+  },
+});
+
+const response = await fetchWithPayment("https://api.example.com/report");
+console.log(await response.json());
+
+// The settlement, including the transaction hash:
+const paymentResponse = response.headers.get("PAYMENT-RESPONSE");
+if (paymentResponse) console.log(decodePaymentResponseHeader(paymentResponse));`}
+</NetCode>
+
+The wrapped fetch makes the request, sees the 402, signs an authorization matching the terms, and retries with a `PAYMENT-SIGNATURE` header. Your code sees one `await` and a 200.
+
+**The RPC URL.** Unlike most chains, building a Stellar payment needs a network read: the client simulates the transfer to learn what must be signed, and reads the current ledger to set the expiry. On Testnet the SDK has a default RPC. On mainnet it has none, so `url` is required. The public endpoint shown on the mainnet version of this page works for trying things out; use a [provider](https://developers.stellar.org/docs/data/apis/rpc/providers) in production.
+
+Already paying on other chains? Add their schemes to the same `schemes` array.
+
+### Keep a spend cap
+
+The x402 client only signs for assets it knows, up to **$1** per payment by default. The `allowedAssets` entry sets your own cap instead, in base units at 7 decimals (`500000` = 0.05 USDC). An agent with an uncapped signer and a tool that fetches arbitrary URLs is a bad combination, so do not set `spendControls: false`.
+
+### Finding endpoints to call
+
+The [Bazaar](/bazaar) lists every verified x402 endpoint paid through this facilitator, and an agent can read it from code. See [discover a merchant's endpoints](/docs/bazaar#3-discover-a-merchants-endpoints).
+
+## 3. Fund the agent
+
+The account needs to exist, to trust USDC, and to hold some:
+
+1. **XLM for the reserve**, once: 1 XLM for the account and 0.5 XLM for the trustline, plus a little to pay for the trustline transaction. This stays in the account.
+2. **A USDC trustline**, once. The [merchant guide](/docs/quickstart-merchant#1-make-sure-your-account-can-receive-usdc) has the code; it is the same for a payer.
+3. **USDC**, as much as you want the agent to be able to spend.
+
+After that it can pay indefinitely without its XLM changing.
+
+<OnlyOn network="testnet">
+All three are free: see [Testnet setup](/docs/quickstart-testnet).
+</OnlyOn>
+
+<OnlyOn network="mainnet">
+Mainnet settles the same way, behind a switch: see [mainnet setup](/docs/quickstart-mainnet).
+</OnlyOn>
+
+## What the agent actually signs
+
+A Soroban authorization entry. In readable form:
+
+```ts
+{
+  credentials: {
+    address: agentAddress,
+    nonce: randomInt64,                   // single use, enforced by the network
+    signatureExpirationLedger: 1234567,   // about maxTimeoutSeconds from now
+  },
+  rootInvocation: {
+    contract: usdcContract,
+    function: "transfer",
+    args: [agentAddress, merchantAddress, 100000n], // from, to, amount
+  },
+}
+```
+
+The signature covers all of that plus the network passphrase. The facilitator cannot alter the recipient or the amount, cannot replay it, and cannot use it on another network. The only discretion we have is whether to submit it.
+
+The entry travels inside a base64 transaction envelope, but the envelope is only a container. We take the call and the signed entry out of it and build a new transaction with our own source account.
+
+## Wallets
+
+In a browser, a wallet has to be able to sign an authorization entry (`signAuthEntry`), not just a transaction. Stellar's documentation lists the Freighter browser extension, Albedo, Hana, HOT, Klever, OneKey and Scopuly as compatible. Freighter Mobile is not. The [test page](/test) uses the Freighter extension.
+
+## When it does not work
+
+| Symptom | Cause |
+| --- | --- |
+| `TrustlineMissingError` from the client | The payer or the merchant has no USDC trustline. |
+| `InsufficientBalanceError` from the client | Not enough USDC. |
+| `invalid_exact_stellar_payload_simulation_failed` | The transfer would fail on-chain. Usually a missing trustline, too little USDC, an expired authorization or one that was already used. |
+| `invalid_exact_stellar_signature_expiration_too_far` | The authorization lives longer than the merchant's `maxTimeoutSeconds` allows. |
+| `unsupported_asset` | The merchant priced the route in a token we do not sponsor, or used the other network's USDC address. |
+| `amount_below_minimum` | Under 0.01 USDC. |
+| `duplicate_settlement` | This exact authorization is being settled, or just was. Sign a new one for a new payment. |
+| `429` | Rate limited. Wait for `Retry-After`; nothing was broadcast. |
+| `503 settle_busy` | Every settlement account was occupied. Retry the same payment. |
+| `503 signer_balance_low` | Our XLM needs topping up. Retry later. |
+| `rejected by spendControls` | Over your cap. Raise `maxAmountPerPayment` if you meant to allow it. |
+
+The full list is in the [API reference](/docs/api-reference#error-codes).

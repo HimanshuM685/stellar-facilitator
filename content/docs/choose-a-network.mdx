@@ -1,0 +1,72 @@
+Stellar has a mainnet, a Testnet and a Futurenet. This facilitator serves the first two from one URL. Futurenet is for features that have not shipped yet, and `@x402/stellar` does not support it.
+
+## Which one do I want
+
+**Testnet (`stellar:testnet`)** for anything that is not production. Friendbot gives you free XLM and the [Circle faucet](https://faucet.circle.com) gives you free USDC. Build here.
+
+**Mainnet (`stellar:pubnet`)** for real money. This instance's mainnet settlement is behind a switch, `MAINNET_ENABLED`, which ships as `false`. While it is off, `/verify` answers normally and `/settle` returns `503 mainnet_disabled`, so you can check an integration without anyone spending anything. Then flip the switch, or [run your own instance](/docs/self-host).
+
+> **Testnet is reset regularly**, which deletes every account, trustline and balance. The Stellar Development Foundation announces the dates. If a setup that worked yesterday reports missing accounts, this is the first thing to check. See [Testnet setup](/docs/quickstart-testnet#after-a-testnet-reset).
+
+## The toggle
+
+Every page on this site reads a single network selection, set by the control in the header. It changes:
+
+- every address, passphrase, RPC and explorer link shown
+- every code sample, so what you copy already points at the network you selected
+- the [transaction log](/logs) and the counters on the front page
+
+The selection is stored in your browser and mirrored into the URL as `?network=…`, so a link you paste into a chat opens on the network you were reading.
+
+Right now you are reading the <NetVal k="networkName" mono={false} /> docs.
+
+## What differs in practice
+
+<div className="not-prose">
+  <div className="glass px-4 py-2">
+    <NetField label="Network" k="networkName" />
+    <NetField label="CAIP-2 (what x402 calls it)" k="caip2" />
+    <NetField label="Passphrase" k="passphrase" />
+    <NetField label="RPC" k="rpc" />
+    <NetField label="Horizon" k="horizon" />
+    <NetField label="Explorer" k="explorer" />
+    <NetField label="USDC contract" k="usdc" />
+    <NetField label="USDC issuer" k="usdcIssuer" />
+  </div>
+</div>
+
+Note the CAIP-2 name for mainnet is `stellar:pubnet`, not `stellar:mainnet`.
+
+<OnlyOn network="testnet">
+On Testnet you pay with Circle's test **USDC**. It has no value and comes from the
+[Circle faucet](https://faucet.circle.com). The receiving account needs a trustline first: see
+[Testnet setup](/docs/quickstart-testnet).
+</OnlyOn>
+
+<OnlyOn network="mainnet">
+Whether this instance will actually settle a mainnet payment depends on `MAINNET_ENABLED`. Check
+[/health](/health): a network reporting `status: "disabled"` will verify but not settle.
+</OnlyOn>
+
+## Switching an existing integration
+
+Change the network identifier in your `accepts` config:
+
+<NetCode lang="ts">
+{`accepts: {
+  scheme: "exact",
+  network: "{{caip2}}",
+  payTo: "GYOUR_MERCHANT_ADDRESS",
+  price: "$0.01",
+}`}
+</NetCode>
+
+`price: "$0.01"` resolves to the right USDC contract on either network. If you write the asset out by hand, change that too: **the USDC contract address is different on each network**, and presenting one network's address on the other is refused as `unsupported_asset`.
+
+On the paying side, a mainnet client must be given an RPC URL, because the SDK has no default for mainnet. See [pay for an endpoint](/docs/quickstart-agent#2-wrap-fetch).
+
+> The same key pair gives the same `G…` address on both networks, but they are separate accounts with separate balances and trustlines. Using different merchant addresses is still a good idea: the log is public, and tying test traffic to your production revenue address makes both easier to analyse than you probably want.
+
+## Separate logs
+
+Each network writes to its own table, so the two views never mix. A mainnet figure on the front page is mainnet only.

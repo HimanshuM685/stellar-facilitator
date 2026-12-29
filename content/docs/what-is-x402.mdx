@@ -1,0 +1,56 @@
+HTTP has had a status code reserved for this since 1997: `402 Payment Required`. It was never specified, just set aside. x402 fills in the blank: a server can answer "you need to pay for this" in a way a machine understands well enough to pay without a human present.
+
+That last part is the point. A checkout page assumes a person who can read, click and wait. An AI agent calling forty APIs cannot do any of that.
+
+## The handshake
+
+```http
+GET /api/report
+→ 402 Payment Required
+  PAYMENT-REQUIRED: <base64 JSON: what it costs, in what token, on what chain, to whom>
+
+GET /api/report
+  PAYMENT-SIGNATURE: <base64 JSON: a signed authorization for exactly that>
+→ 200 OK
+  PAYMENT-RESPONSE: <base64 JSON: the transaction hash>
+```
+
+Two requests. The second one carries payment. No redirect, no session, no webhook, no callback URL.
+
+## The four parties
+
+| Party | Role |
+| --- | --- |
+| **Payer** | A person's wallet or an agent's key. Signs payment authorizations. Holds the USDC. |
+| **Resource server** | Your API. Declares the price, checks payment, serves the content. |
+| **Facilitator** | This service. Verifies authorizations, submits them on-chain, pays the XLM fee. Never holds the payment. |
+| **Chain** | Stellar. Executes the transfer and is the record of it. |
+
+The facilitator is optional in the protocol: your server could talk to the chain itself. You would then need an RPC connection, a funded hot account, sequence number management, and the discipline to simulate before broadcasting. Delegating that is why facilitators exist.
+
+## What "no fees for the payer" means
+
+The fee is still paid. **Someone else pays it.** Stellar makes this possible because a smart contract call separates two things that a simple payment ties together:
+
+- the **source account** of the transaction, which supplies the sequence number and pays the fee
+- the **authorization entries** inside it, which say who agreed to what
+
+A USDC `transfer` needs the authorization of the account the money leaves, but that account does not have to send the transaction. So the payer signs an authorization entry, and we send the transaction.
+
+The proof is easy to read on-chain: the payer's USDC falls by exactly the authorized amount, and **their XLM balance does not change by a single stroop**. [`pnpm smoke`](/docs/self-host#checking-it-works) asserts both, and the [test page](/test) shows you both balances before and after.
+
+> The payer still needs a Stellar account that exists, and an account locks up a small XLM reserve: 1 XLM, plus 0.5 XLM for the USDC trustline at the current base reserve of 0.5 XLM. That is a deposit the network requires for storage, not a fee, and paying through x402 never touches it.
+
+## What the signature can and cannot do
+
+An authorization entry commits to the contract, the function, the recipient, the exact amount, an expiry ledger and a single-use nonce. The network's passphrase is part of what is signed too. So:
+
+- We cannot change the amount, redirect the funds, or reuse it. The network enforces all three.
+- We cannot take a Testnet signature to mainnet.
+- We can decline to submit it. That is the full extent of our power, and the reason "non-custodial" is accurate rather than marketing.
+
+If we vanished mid-payment, the worst outcome is an authorization that expires unused.
+
+## Next
+
+[Choose a network](/docs/choose-a-network), then [charge for an endpoint](/docs/quickstart-merchant).

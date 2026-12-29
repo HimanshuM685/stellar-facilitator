@@ -1,0 +1,76 @@
+## Currently selected: <NetVal k="networkName" mono={false} />
+
+<div className="not-prose">
+  <div className="glass px-4 py-2">
+    <NetField label="CAIP-2" k="caip2" />
+    <NetField label="Passphrase" k="passphrase" />
+    <NetField label="RPC" k="rpc" />
+    <NetField label="Horizon" k="horizon" />
+    <NetField label="Explorer" k="explorer" />
+    <NetField label="Friendbot" k="friendbot" />
+    <NetField label="USDC faucet" k="faucet" />
+    <NetField label="USDC contract" k="usdc" />
+    <NetField label="USDC issuer" k="usdcIssuer" />
+  </div>
+</div>
+
+## Both networks side by side
+
+| | Mainnet | Testnet |
+| --- | --- | --- |
+| CAIP-2 | `stellar:pubnet` | `stellar:testnet` |
+| Passphrase | `Public Global Stellar Network ; September 2015` | `Test SDF Network ; September 2015` |
+| RPC (our default) | `https://mainnet.sorobanrpc.com` | `https://soroban-testnet.stellar.org` |
+| Horizon | `https://horizon.stellar.org` | `https://horizon-testnet.stellar.org` |
+| Explorer | `https://stellar.expert/explorer/public` | `https://stellar.expert/explorer/testnet` |
+| Free XLM | none | `https://friendbot.stellar.org` |
+| Free USDC | none | `https://faucet.circle.com` |
+| Data | permanent | reset on a published schedule |
+
+The Stellar Development Foundation runs the Testnet RPC but does not offer a public one for mainnet. The default above is a community endpoint with no guarantees. For production, pick one from [Stellar's provider list](https://developers.stellar.org/docs/data/apis/rpc/providers).
+
+**Futurenet** (`Test SDF Future Network ; October 2022`) is not served. `@x402/stellar` knows only the two networks above.
+
+## Stellar facts that matter to a facilitator
+
+**The passphrase is the chain ID.** It is mixed into every signature, which is what stops a Testnet authorization from working on mainnet.
+
+**Addresses are case-sensitive.** `G…` is an account, `C…` is a contract, `S…` is a secret key and must never be shared. All are upper-case base32 with a checksum.
+
+**One transaction at a time per account.** Sequence numbers must be used in order, so parallel settlement needs several source accounts. See [how it works](/docs/how-it-works#one-sequence-number-per-account).
+
+**Accounts have to exist, and hold a reserve.** An address with no XLM is not an account yet. The minimum is 1 XLM, plus 0.5 XLM for each trustline or other entry it owns. That part of a balance cannot be spent on fees, so [/health](/health) reports the spendable amount instead.
+
+**Ledgers close about every five seconds**, and a transaction in a closed ledger is final. There are no reorganisations to wait out.
+
+**Failed transactions are charged.** A transaction that makes it into a ledger pays its fee even if the call inside fails. That is why `/settle` simulates first.
+
+**Contract data has a lifetime.** Entries that are not renewed are archived, and using one again costs more. USDC is used constantly, so this rarely matters here, but an unusual fee on a quiet contract is often this.
+
+## Looking things up
+
+<NetCode lang="bash">
+{`# The current ledger
+curl -s {{rpc}} -H 'content-type: application/json' \\
+  -d '{"jsonrpc":"2.0","id":1,"method":"getLatestLedger"}' | jq '.result.sequence'
+
+# What inclusion fees are being paid for contract calls right now
+curl -s {{rpc}} -H 'content-type: application/json' \\
+  -d '{"jsonrpc":"2.0","id":1,"method":"getFeeStats"}' | jq '.result.sorobanInclusionFee'
+
+# An account's balances and trustlines
+curl -s {{horizon}}/accounts/GYOUR_ADDRESS | jq '.balances'
+
+# Everything our fee account has paid for
+curl -s "{{horizon}}/accounts/GFACILITATOR_ADDRESS/transactions?order=desc&limit=20" \\
+  | jq '._embedded.records[] | {hash, fee_charged, successful}'`}
+</NetCode>
+
+That last one lets you audit our spending independently of the figures we report. The address is `signer` in [/health](/health).
+
+## Useful links
+
+- [Stellar networks](https://developers.stellar.org/docs/networks)
+- [x402 on Stellar](https://developers.stellar.org/docs/build/agentic-payments/x402)
+- [Circle's USDC contract addresses](https://developers.circle.com/stablecoins/usdc-contract-addresses)
+- [x402 specification](https://github.com/x402-foundation/x402)

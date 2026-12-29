@@ -1,0 +1,116 @@
+The mechanism in full, including what we can do with your signature and what we cannot.
+
+## The sequence
+
+```
+payer                merchant                facilitator           Stellar
+  │                     │                       │                     │
+  │── GET /report ─────▶│                       │                     │
+  │◀── 402 + terms ─────│                       │                     │
+  │                     │                       │                     │
+  │── simulate transfer, read current ledger ────────────────────────▶│
+  │ sign authorization  │                       │                     │
+  │ entry (no fee)      │                       │                     │
+  │                     │                       │                     │
+  │── GET /report ─────▶│                       │                     │
+  │   PAYMENT-SIGNATURE │── POST /verify ──────▶│                     │
+  │                     │                       │── simulate ────────▶│
+  │                     │◀── isValid: true ─────│                     │
+  │                     │                       │                     │
+  │                     │  (your handler runs)  │                     │
+  │                     │                       │                     │
+  │                     │── POST /settle ──────▶│                     │
+  │                     │                       │── simulate again ──▶│
+  │                     │                       │── new transaction, ▶│
+  │                     │                       │   our source + fee  │
+  │                     │◀── tx hash ───────────│◀── in a ledger ─────│
+  │◀── 200 + content ───│                       │                     │
+  │   PAYMENT-RESPONSE  │                       │                     │
+```
+
+**Your handler runs between verify and settle.** A request that fails inside your code does not charge the customer.
+
+**`/settle` checks everything again before it broadcasts.** Nothing concluded a moment earlier is assumed to still hold.
+
+## What the payer signs
+
+A Soroban authorization entry for one call, `transfer(from, to, amount)`, on the USDC contract. The signature covers:
+
+- the contract, the function and all three arguments
+- a random nonce, which the network accepts once
+- the last ledger in which it is valid
+- the network's passphrase
+
+It is not a transaction. The payer never broadcasts anything, and no XLM leaves their account.
+
+### Expiry is a ledger number, not a time
+
+Stellar has no "valid until 12:05" for an authorization. The client converts `maxTimeoutSeconds` into a number of ledgers, using the recent average closing time read from Horizon, and adds that to the current ledger. At about five seconds per ledger, 60 seconds is roughly 12 ledgers. We make the same calculation and refuse an authorization that lives noticeably longer than the merchant asked for, with a tolerance of two ledgers.
+
+## What we do on `/verify`
+
+Read-only. No transaction, no fee. `@x402/stellar`, the official package, does the protocol work:
+
+1. Confirm the payload is a single call to `transfer` on the expected contract, with the recipient and amount the merchant asked for.
+2. Simulate it. This is where a bad signature, a missing trustline, a used nonce or a balance that is too low shows up.
+3. Confirm the simulation produced exactly one transfer event, matching the payment.
+4. Confirm the fee is under our ceiling.
+5. Confirm the only authorization is the payer's, that it contains no extra calls, that nothing asks for *our* authorization, and that its expiry is acceptable.
+
+Step 5 protects us. A transaction we sign as source could otherwise be made to spend our own funds.
+
+## What we do on `/settle`
+
+1. Refuse a repeat of an authorization that is being settled right now, or was settled in the last minute.
+2. Wait for a free source account, up to 20 seconds.
+3. Run all the `/verify` checks again.
+4. Build a **new transaction** with our source account, containing the payer's call and signed authorization. The envelope the payer sent is thrown away.
+5. Submit it, wait for the ledger, and return the hash.
+
+## One sequence number per account
+
+Every transaction from a Stellar account must use that account's next sequence number. Two settlements built at the same moment from the same account pick the same number, and one of them is rejected. A facilitator that ignores this works in a demo and fails under load.
+
+So each source account carries one settlement at a time, and the rest queue. A ledger closes about every five seconds, which limits one account to roughly ten settlements a minute.
+
+To go faster, the operator adds **channel accounts**. Each settlement takes a free channel, which lends only its sequence number. The main account pays the fee by wrapping the transaction in a fee bump. Three channels allow three settlements at the same time, and there is still just one account to keep topped up.
+
+If nothing frees up within 20 seconds, `/settle` answers `503 settle_busy`. Nothing was broadcast, and the same payment can be sent again while its authorization is still valid.
+
+## The same payment, twice
+
+If a client sends one payment to your API twice at the same moment, both requests pass `/verify`, because neither has settled yet. Only one can be right.
+
+We answer the second with `duplicate_settlement` rather than repeating the first one's success. Had we said "yes" to both, your server would have served two responses for one payment. The network enforces the same rule through the nonce; refusing early just saves us the fee for a transaction that cannot succeed.
+
+## The trust model
+
+What we are able to do with an authorization you hand us:
+
+| | Possible? | Enforced by |
+| --- | --- | --- |
+| Change the amount | No | It is in the signed call |
+| Redirect the funds | No | The recipient is in the signed call |
+| Replay it | No | Single-use nonce |
+| Use it after it expires | No | Expiry ledger, checked by the network |
+| Use it on the other network | No | The passphrase is part of the signature |
+| Take custody of the USDC | No | It never enters our account |
+| **Decline to submit it** | **Yes** | Nothing prevents this |
+| **Learn that the payment exists** | **Yes** | We see payer, merchant, amount and URL |
+
+That last row is the real cost of using a facilitator: metadata. We publish it in the [transaction log](/logs). We do not store authorizations or nonces.
+
+If we were fully compromised, the loss is the XLM in our own accounts. There is no pool of customer funds, because nothing is pooled.
+
+## What a payment costs us
+
+The fee has two parts:
+
+- **The resource fee**, for the computation and storage the call uses. A USDC transfer with a signed authorization simulates at roughly 17,000 stroops on Testnet. Part of that is a deposit against the worst case, and what is not used is refunded.
+- **The inclusion fee**, a bid for a place in the ledger. We bid up to 1,000 stroops by default. The network charges the going rate, which may be less.
+
+In our Testnet runs a settlement was actually charged about **11,700 stroops, or 0.0012 XLM**.
+
+We refuse any payment that would cost more than 50,000 stroops (0.005 XLM) in total. The fee actually charged for each settlement is in the [log](/logs).
+
+> If you simulate a transfer yourself **without** a signature, you will see a number about ten times higher. The simulator does not know the expiry yet, so it prices storage for the nonce at the longest possible lifetime. Measure with a signed entry.
