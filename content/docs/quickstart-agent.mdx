@@ -15,8 +15,8 @@ You are reading the <NetVal k="networkName" mono={false} /> version of this page
 import { createEd25519Signer } from "@x402/stellar";
 import { ExactStellarScheme } from "@x402/stellar/exact/client";
 
-// A Stellar secret key: 56 characters starting with S.
-const signer = createEd25519Signer(process.env.AGENT_SECRET_KEY!, "{{caip2}}");
+// Your private key: 56 characters starting with S.
+const signer = createEd25519Signer(process.env.AGENT_PRIVATE_KEY!, "{{caip2}}");
 
 const fetchWithPayment = wrapFetchWithPaymentFromConfig(fetch, {
   schemes: [{ network: "{{caip2}}", client: new ExactStellarScheme(signer, { url: "{{rpc}}" }) }],
@@ -105,8 +105,10 @@ In a browser, a wallet has to be able to sign an authorization entry (`signAuthE
 | `unsupported_asset` | The merchant priced the route in a token we do not sponsor, or used the other network's USDC address. |
 | `amount_below_minimum` | Under 0.01 USDC. |
 | `duplicate_settlement` | This exact authorization is being settled, or just was. Sign a new one for a new payment. |
-| `429` | Rate limited. Wait for `Retry-After`; nothing was broadcast. |
+| `429 rate_limited` | Wait for `Retry-After`; nothing was broadcast. |
+| `429 daily_limit_reached` | The merchant has used its settlements for today. Only they can ask for more. |
 | `503 settle_busy` | Every settlement account was occupied. Retry the same payment. |
+| `503 store_unavailable` | Our database is down. Retry later. |
 | `503 signer_balance_low` | Our XLM needs topping up. Retry later. |
 | `rejected by spendControls` | Over your cap. Raise `maxAmountPerPayment` if you meant to allow it. |
 

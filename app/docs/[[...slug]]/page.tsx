@@ -56,7 +56,7 @@ export default async function DocPage({ params }: { params: Promise<Params> }) {
       </FadeIn>
 
       {(prev || next) && (
-        <Reveal role="navigation" aria-label="Previous and next page" className="mt-16 flex gap-3 border-t border-ink-line pt-6 text-sm">
+        <Reveal role="navigation" aria-label="Previous and next page" className="mt-16 flex flex-wrap gap-3 border-t border-ink-line pt-6 text-sm">
           {prev && (
             <Link
               href={docHref(prev.slug)}

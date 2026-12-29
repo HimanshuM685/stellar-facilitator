@@ -114,7 +114,7 @@ import { createEd25519Signer } from "@x402/stellar";
 import { ExactStellarScheme } from "@x402/stellar/exact/client";
 
 const network = "${network}";
-const signer = createEd25519Signer(process.env.AGENT_SECRET_KEY!, network);
+const signer = createEd25519Signer(process.env.AGENT_PRIVATE_KEY!, network);
 
 const fetchWithPayment = wrapFetchWithPaymentFromConfig(fetch, {
   schemes: [{ network, client: new ExactStellarScheme(signer${rpc}) }],

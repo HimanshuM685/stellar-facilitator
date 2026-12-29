@@ -1,6 +1,7 @@
 /**
- * Neon Postgres access for the payment log (public log only; settlement does not depend on it). One table per network, named in
- * lib/networks.ts. Raw SQL via the Neon HTTP driver — no ORM for four queries.
+ * Neon Postgres access, and the public payment log. One log table per network,
+ * named in lib/networks.ts. The settlement state is in lib/coordinator.ts.
+ * Raw SQL via the Neon HTTP driver — no ORM for four queries.
  *
  * Table names are interpolated as identifiers, which is only safe because they
  * come from the `NETWORKS` registry (a closed set of literals) and never from
@@ -9,7 +10,7 @@
 
 import { neon, type NeonQueryFunction } from "@neondatabase/serverless";
 import { NETWORK_KEYS, NETWORKS, type NetworkKey } from "./networks";
-import { bazaarSchema, schemaFor } from "./schema";
+import { bazaarSchema, coordinatorSchema, schemaFor } from "./schema";
 
 let cached: NeonQueryFunction<false, false> | undefined;
 
@@ -30,7 +31,7 @@ export function db(): NeonQueryFunction<false, false> {
 let schemaReady: Promise<void> | undefined;
 
 /**
- * Creates the log tables if they are missing, once per process. Means a fresh
+ * Creates the tables if they are missing, once per process. Means a fresh
  * database works without anyone remembering `pnpm migrate`. A failure is not
  * cached, so the next request retries.
  */
@@ -39,7 +40,7 @@ export function ensureSchema(): Promise<void> {
     for (const net of NETWORK_KEYS) {
       for (const statement of schemaFor(tableFor(net))) await db().query(statement);
     }
-    for (const statement of bazaarSchema) await db().query(statement);
+    for (const statement of [...coordinatorSchema, ...bazaarSchema]) await db().query(statement);
   })().catch((error) => {
     schemaReady = undefined;
     throw error;

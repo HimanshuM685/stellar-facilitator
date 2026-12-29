@@ -4,11 +4,12 @@
  *   pnpm setup-testnet
  *
  * Generates whichever keys are missing from .env.local, funds the accounts with
- * Friendbot, and adds the USDC trustlines the payer and merchant need. Existing
+ * Friendbot, adds the USDC trustlines the payer and merchant need, and creates the
+ * channel accounts. Existing
  * keys are kept, so it is safe to run again, which is also how to recover after a
  * Testnet reset wipes every account.
  *
- * Secret keys go to .env.local (git-ignored) and are never printed.
+ * Private keys go to .env.local (git-ignored) and are never printed.
  */
 
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
@@ -16,9 +17,10 @@ import { Asset, BASE_FEE, Keypair, Operation, TransactionBuilder } from "@stella
 import { rpcFor, tokenBalance, xlmBalance } from "../lib/chain";
 import { NETWORKS } from "../lib/networks";
 import { formatUnits } from "../lib/units";
+import { createChannels } from "./setup-channels";
 
 const ENV_FILE = ".env.local";
-const CHANNELS = 3;
+const CHANNELS = "10";
 const net = "testnet";
 const { passphrase, friendbot, faucet, assets } = NETWORKS[net];
 const usdc = assets[0]!;
@@ -26,29 +28,25 @@ const usdc = assets[0]!;
 const existing = existsSync(ENV_FILE) ? readFileSync(ENV_FILE, "utf8") : "";
 const added: string[] = [];
 
-/** The configured value, or a freshly generated one queued for .env.local. */
-function secret(name: string, generate = () => Keypair.random().secret()): string {
-  const current = process.env[name]?.trim();
-  if (current) return current;
-  const value = generate();
-  added.push(`${name}=${value}`);
-  return value;
+/** The configured value, or a new one queued for .env.local. */
+function setting(name: string, generate = () => Keypair.random().secret()): string {
+  const value = process.env[name]?.trim();
+  if (value) return value;
+  process.env[name] = generate();
+  added.push(`${name}=${process.env[name]}`);
+  return process.env[name];
 }
 
-const main = Keypair.fromSecret(secret("FACILITATOR_SECRET_KEY"));
-const channels = secret("CHANNEL_SECRET_KEYS", () =>
-  Array.from({ length: CHANNELS }, () => Keypair.random().secret()).join(","),
-)
-  .split(",")
-  .map((s) => Keypair.fromSecret(s.trim()));
-const payer = Keypair.fromSecret(secret("SMOKE_PAYER_SECRET_KEY"));
-const merchant = Keypair.fromSecret(secret("SMOKE_MERCHANT_SECRET_KEY"));
+const main = Keypair.fromSecret(setting("FACILITATOR_PRIVATE_KEY"));
+setting("CHANNEL_COUNT", () => CHANNELS);
+const payer = Keypair.fromSecret(setting("SMOKE_PAYER_PRIVATE_KEY"));
+const merchant = Keypair.fromSecret(setting("SMOKE_MERCHANT_PRIVATE_KEY"));
 
 // Written before anything is funded, so an interrupted run never strands an account.
 if (added.length > 0) {
   const gap = existing && !existing.endsWith("\n") ? "\n" : "";
   appendFileSync(ENV_FILE, `${gap}\n# Testnet only, from pnpm setup-testnet\n${added.join("\n")}\n`, { mode: 0o600 });
-  console.log(`Wrote ${added.length} new key(s) to ${ENV_FILE}\n`);
+  console.log(`Wrote ${added.length} new setting(s) to ${ENV_FILE}\n`);
 }
 
 async function fund(address: string): Promise<void> {
@@ -74,11 +72,11 @@ async function trustUsdc(account: Keypair): Promise<void> {
   if (result.status !== "SUCCESS") throw new Error(`Trustline transaction ${hash} ended as ${result.status}`);
 }
 
-await Promise.all([main, ...channels, payer, merchant].map((k) => fund(k.publicKey())));
+await Promise.all([main, payer, merchant].map((k) => fund(k.publicKey())));
 await Promise.all([payer, merchant].map(trustUsdc));
+await createChannels(net, true);
 
 console.log(`facilitator  ${main.publicKey()}`);
-channels.forEach((k, i) => console.log(`channel ${i + 1}    ${k.publicKey()}`));
 console.log(`merchant     ${merchant.publicKey()}`);
 console.log(`payer        ${payer.publicKey()}`);
 

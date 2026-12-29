@@ -477,6 +477,7 @@ button { font-family: inherit; }
   font-weight: 600;
 }
 .prose-docs :not(pre) > code {
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   font-size: 0.85em;
   background: var(--color-ink-raised);

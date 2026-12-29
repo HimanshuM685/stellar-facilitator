@@ -54,8 +54,8 @@ accepts: {
 ## Running your own on mainnet
 
 1. **Fund the fee account with XLM and watch it.** Below `MIN_SIGNER_BALANCE_XLM`, `/settle` refuses cleanly instead of broadcasting.
-2. **Fund the channel accounts too**, if you use them. They pay no fees, but each has to exist, which takes the 1 XLM reserve.
-3. **Use a paid RPC provider.** The default public endpoint is fine for trying things out and gives you no guarantees.
+2. **Create the channel accounts** with `pnpm setup-channels --network=mainnet`. They pay no fees, but each holds the 1 XLM reserve.
+3. **Use a paid RPC provider.** The public endpoint allows 60 calls per 10 seconds, which is about four settlements.
 4. **Run `pnpm verify-assets`.** It proves the registry's USDC address against the live network.
 5. **Do one small payment** with `pnpm smoke --network=mainnet` before you point customers at it. It spends real USDC.
 

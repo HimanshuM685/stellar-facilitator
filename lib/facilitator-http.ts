@@ -125,7 +125,7 @@ export function errorResponse(
 ): NextResponse {
   if (error instanceof RateLimitedError) {
     return NextResponse.json(
-      { error: "rate_limited", message: error.message },
+      { error: error.reason, message: error.message },
       { status: 429, headers: { "Retry-After": String(error.retryAfter) } },
     );
   }

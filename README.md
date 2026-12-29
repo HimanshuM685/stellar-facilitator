@@ -105,7 +105,7 @@ import { createEd25519Signer } from "@x402/stellar";
 import { ExactStellarScheme } from "@x402/stellar/exact/client";
 
 const network = "stellar:testnet";
-const signer = createEd25519Signer(process.env.AGENT_SECRET_KEY!, network);
+const signer = createEd25519Signer(process.env.AGENT_PRIVATE_KEY!, network);
 
 const fetchWithPayment = wrapFetchWithPaymentFromConfig(fetch, {
   // Mainnet has no default RPC, so there you must pass { url } as a second argument.
@@ -126,9 +126,9 @@ Full guide: [content/docs/quickstart-agent.mdx](content/docs/quickstart-agent.md
 
 - **Protocol work is not written here.** Checking the payload, the authorization, its expiry, the simulation and the transfer events, and building and confirming the transaction, are all done by the official `@x402/stellar`.
 - **Guards run first** (`lib/guards.ts`): allowlist, minimum amount, rate limits, then for `/settle` the mainnet switch and our XLM balance.
-- **Settlements are queued** (`lib/settle-queue.ts`). A Stellar account has one sequence number, so two transactions built from it at once collide. Each source account carries one settlement at a time. Optional channel accounts (`CHANNEL_SECRET_KEYS`) add parallelism, and the main account still pays every fee through a fee bump.
+- **Any number of server instances can share one key** (`lib/coordinator.ts`). A Stellar account has one sequence number, so two transactions built from it at once collide. Instances borrow channel accounts from a table in Postgres, one settlement at a time each. The channels are derived from the main key, and the main account pays every fee.
 - **A doubled payment settles once.** The second request gets `duplicate_settlement`, so a merchant never hears "paid" twice for one payment.
-- **Logging never blocks a payment.** If the database is down, payments still settle.
+- **Nobody is told "failed" about a payment that may have landed** (`lib/settle.ts`). The hash is stored before broadcast, so another instance can finish the job.
 - **`lib/networks.ts` is the only place addresses live.** Guards, docs, `/assets` and scripts all read it.
 
 ```
@@ -136,16 +136,17 @@ lib/
   networks.ts          networks and allowed tokens
   chain.ts             RPC clients, keys, balances, reading payloads, asset checks
   facilitator.ts       one x402 facilitator per network, settlement, logging hooks
-  settle-queue.ts      one settlement per source account; duplicate detection
+  settle.ts            one settlement, start to finish
+  coordinator.ts       state shared by all instances: channels, claims, counters
   facilitator-http.ts  request parsing shared by /verify and /settle
   guards.ts            allowlist, minimum, rate limits, balance floor, mainnet switch
   bazaar.ts            the directory: registration, live checks, listing
-  db.ts, schema.ts     payment log
+  db.ts, schema.ts     Neon access, tables, payment log
   redact.ts            scrubs error text before it is stored or returned
 app/(facilitator)/     the x402 API at the bare origin
 app/api/               JSON for the website
 content/docs/          documentation (MDX)
-scripts/               setup-testnet, verify-assets, smoke, migrate, guards.test
+scripts/               setup-testnet, setup-channels, approve, verify-assets, smoke, tests
 ```
 
 ## API
@@ -165,26 +166,28 @@ Request and response shapes, and every error code: [content/docs/api-reference.m
 
 ## Configuration
 
-[`.env.example`](.env.example) lists every variable. The ones that matter most:
+The ones that matter most ([all of them](content/docs/self-host.mdx)):
 
 | Variable | Notes |
 | --- | --- |
-| `FACILITATOR_SECRET_KEY` | Required. Pays every fee. |
-| `CHANNEL_SECRET_KEYS` | Optional. One more parallel settlement per key. |
-| `DATABASE_URL` | Optional. Neon Postgres (no other host) for the log and the Bazaar. |
+| `FACILITATOR_PRIVATE_KEY` | Required. Pays every fee. Starts with `S`. |
+| `DATABASE_URL` | Required in production. Neon Postgres (no other host). |
+| `CHANNEL_COUNT` | How many settlements can run at once. Create them with `pnpm setup-channels`. |
+| `ADMIN_CONTACT` | Shown to a merchant over the daily limit. |
 | `CLIENT_IP_HEADER` | The header your proxy overwrites with the caller's address. `x-forwarded-for` by default. |
 | `MAINNET_ENABLED` | `false` by default. Must be exactly `true` to settle real USDC. |
-| `RPC_URL_MAINNET` | Defaults to a community endpoint. Use a provider in production. |
+| `RPC_URL_MAINNET` | Required for real mainnet traffic. A paid provider. |
 
-There is no daily fee budget. The most anyone can make you spend is the XLM in the fee account.
+**Limits:** 55 settlements a second for the whole service, and 1,000 a day per merchant. `pnpm approve <address> <per day>` raises one merchant's. There is no total daily budget: the most anyone can make you spend is the XLM in the fee account.
 
-**Deploying:** run it as one long-lived process (`pnpm build && pnpm start`). The queue, duplicate check and rate limits live in memory, so several instances sharing the same keys can collide. That costs a failed or repeated transaction fee, never a double payment. Details: [content/docs/self-host.mdx](content/docs/self-host.mdx).
+**Deploying:** on Vercel with Neon, in five steps: [content/docs/self-host.mdx](content/docs/self-host.mdx#deploying-to-vercel).
 
 ## Testing
 
 ```bash
 pnpm typecheck
 pnpm test            # no network needed
+pnpm test:db         # the settlement flow against DATABASE_URL
 pnpm verify-assets   # both live networks
 pnpm smoke           # a real payment against a running server
 pnpm smoke --parallel=3

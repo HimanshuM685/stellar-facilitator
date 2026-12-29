@@ -14,6 +14,7 @@
  */
 
 import { facilitatorKeys, spendableXlm } from "./chain";
+import { store } from "./coordinator";
 import { findAsset, NETWORKS, type AssetDef, type NetworkKey } from "./networks";
 import { formatUnits, parseUnits, XLM_DECIMALS } from "./units";
 
@@ -63,7 +64,7 @@ function envOr<T>(
  * so the fallback behaviour above is testable without a subprocess.
  */
 export function readConfig(env: Env = process.env) {
-  /** A rate limit in requests per minute. 0 is a deliberate "off"; negative is not. */
+  /** A rate limit. 0 is a deliberate "off"; negative is not. */
   const num = (name: string, fallback: number) =>
     envOr(env, name, fallback, Number, (v) => Number.isFinite(v) && v >= 0);
   /** A payment amount in base units. Never negative. */
@@ -90,11 +91,12 @@ export function readConfig(env: Env = process.env) {
     // default is the 100-stroop minimum, which mainnet regularly outbids.
     inclusionFeeStroops: stroops("INCLUSION_FEE_STROOPS", 1_000, 100),
     rateLimit: {
-      ip: num("RATE_LIMIT_IP_PER_MIN", 120),
-      payer: num("RATE_LIMIT_PAYER_PER_MIN", 30),
-      payTo: num("RATE_LIMIT_PAYTO_PER_MIN", 120),
-      global: num("RATE_LIMIT_GLOBAL_PER_MIN", 1200),
+      ip: num("RATE_LIMIT_IP_PER_MIN", 600),
+      settlesPerSecond: num("SETTLES_PER_SECOND", 55),
+      settlesPerMerchantPerDay: num("SETTLES_PER_MERCHANT_PER_DAY", 1_000),
     },
+    // Where a merchant over their daily limit asks for more: an email address or a link.
+    adminContact: envValue(env, "ADMIN_CONTACT"),
     // Spendable XLM, so the account reserve is already excluded.
     minSignerBalanceStroops: xlm("MIN_SIGNER_BALANCE_XLM", "1"),
   } as const;
@@ -109,8 +111,9 @@ export const config = readConfig();
 type Bucket = { count: number; resetAt: number };
 
 const WINDOW_MS = 60_000;
-// ponytail: per-process counters. Correct for a single instance; if we ever run
-// more than one replica, move these to a Postgres counter or Redis.
+// ponytail: per process, so each instance allows the full per-IP limit. That is
+// enough to stop a loop without a database read on every /verify; add a Vercel
+// Firewall rule if it has to be exact. The settlement limits below are shared.
 const buckets = new Map<string, Bucket>();
 
 /** Returns seconds until reset when the key is over its limit, else null. */
@@ -149,22 +152,60 @@ export function clientIp(headers: Headers, header: string = config.clientIpHeade
 }
 
 export class RateLimitedError extends Error {
-  constructor(readonly retryAfter: number) {
-    super("Too many requests. Nothing was broadcast.");
+  constructor(
+    readonly reason: "rate_limited" | "daily_limit_reached",
+    message: string,
+    readonly retryAfter: number,
+  ) {
+    super(message);
     this.name = "RateLimitedError";
   }
 }
 
+const DAY_SECONDS = 86_400;
+
 /**
- * Counts a payment against its payer and merchant. Call it only once the payment
- * has verified: before that the addresses are claims, and anyone could use up
- * someone else's limit by naming them.
+ * Counts one settlement against the service-wide rate and the merchant's daily
+ * allowance, shared by every instance. Call it only once the payment has verified:
+ * before that `payTo` is a claim, and anyone could use up someone else's allowance
+ * by naming them. Returns how to give the merchant's allowance back.
  */
-export function limitParties(payer: string | undefined, payTo: string): void {
-  const retryAfter =
-    hit(`payto:${payTo}`, config.rateLimit.payTo) ??
-    (payer ? hit(`payer:${payer}`, config.rateLimit.payer) : null);
-  if (retryAfter !== null) throw new RateLimitedError(retryAfter);
+export async function reserveSettlement(net: NetworkKey, payTo: string): Promise<() => Promise<void>> {
+  const shared = store();
+  const now = Math.floor(Date.now() / 1000);
+  const { settlesPerSecond, settlesPerMerchantPerDay } = config.rateLimit;
+
+  if (settlesPerSecond > 0 && !(await shared.count(`second:${now}`, settlesPerSecond, 60))) {
+    throw new RateLimitedError("rate_limited", "The facilitator is at its maximum settlement rate. Nothing was broadcast.", 1);
+  }
+
+  const approved = await shared.merchantLimit(payTo);
+  if (approved === null && settlesPerMerchantPerDay === 0) return async () => {};
+  const limit = approved ?? settlesPerMerchantPerDay;
+  const key = `day:${net}:${Math.floor(now / DAY_SECONDS)}:${payTo}`;
+  if (!(await shared.count(key, limit, 2 * DAY_SECONDS))) {
+    const contact = config.adminContact ? ` at ${config.adminContact}` : "";
+    throw new RateLimitedError(
+      "daily_limit_reached",
+      `This merchant has used its ${limit} free settlements for today (UTC). Nothing was broadcast. ` +
+        `Contact the administrator${contact} to be approved for more.`,
+      DAY_SECONDS - (now % DAY_SECONDS),
+    );
+  }
+  return () => shared.uncount(key);
+}
+
+/** A few seconds old at most, so a burst of settlements shares one RPC read. */
+const BALANCE_MS = 5_000;
+const balances = new Map<NetworkKey, { at: number; read: Promise<bigint> }>();
+
+function payerBalance(net: NetworkKey): Promise<bigint> {
+  const known = balances.get(net);
+  if (known && Date.now() - known.at < BALANCE_MS) return known.read;
+  const read = (async () => spendableXlm(net, facilitatorKeys().payer))();
+  balances.set(net, { at: Date.now(), read });
+  read.catch(() => balances.delete(net));
+  return read;
 }
 
 /* ------------------------------------------------------------------ *
@@ -188,7 +229,7 @@ export type PreflightResult =
 
 /**
  * Runs every cheap check, in rising order of cost: string comparisons first,
- * then in-memory counters, then (settle only) RPC and database reads.
+ * then an in-memory counter, then (settle only) an RPC read.
  */
 export async function preflight(input: PreflightInput): Promise<PreflightResult> {
   const net = NETWORKS[input.net];
@@ -244,9 +285,7 @@ export async function preflight(input: PreflightInput): Promise<PreflightResult>
     };
   }
 
-  const limited =
-    // Global last, so requests refused for one IP do not use up everyone's share.
-    hit(`ip:${input.ip}`, config.rateLimit.ip) ?? hit(`global`, config.rateLimit.global);
+  const limited = hit(`ip:${input.ip}`, config.rateLimit.ip);
 
   if (limited !== null) {
     return {
@@ -275,7 +314,7 @@ export async function preflight(input: PreflightInput): Promise<PreflightResult>
   // One RPC read so an empty wallet is a clear 503 rather than a failed broadcast.
   let balance: bigint;
   try {
-    balance = await spendableXlm(input.net, facilitatorKeys().payer);
+    balance = await payerBalance(input.net);
   } catch (error) {
     console.error(`[preflight] signer balance unreadable on ${input.net}:`, (error as Error).message);
     return {

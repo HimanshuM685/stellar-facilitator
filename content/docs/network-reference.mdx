@@ -35,7 +35,7 @@ The Stellar Development Foundation runs the Testnet RPC but does not offer a pub
 
 **The passphrase is the chain ID.** It is mixed into every signature, which is what stops a Testnet authorization from working on mainnet.
 
-**Addresses are case-sensitive.** `G…` is an account, `C…` is a contract, `S…` is a secret key and must never be shared. All are upper-case base32 with a checksum.
+**Addresses are case-sensitive.** `G…` is an account, `C…` is a contract, `S…` is a private key (Stellar calls it a secret key) and must never be shared. All are upper-case base32 with a checksum.
 
 **One transaction at a time per account.** Sequence numbers must be used in order, so parallel settlement needs several source accounts. See [how it works](/docs/how-it-works#one-sequence-number-per-account).
 

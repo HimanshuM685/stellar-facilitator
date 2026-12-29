@@ -26,11 +26,11 @@ import {
 process.env.MIN_AMOUNT_BASE_UNITS = "100000";
 process.env.MAINNET_ENABLED = "false";
 process.env.RATE_LIMIT_IP_PER_MIN = "3";
-process.env.RATE_LIMIT_PAYER_PER_MIN = "2";
-process.env.RATE_LIMIT_PAYTO_PER_MIN = "1000";
-process.env.RATE_LIMIT_GLOBAL_PER_MIN = "1000";
+process.env.SETTLES_PER_MERCHANT_PER_DAY = "2";
+process.env.ADMIN_CONTACT = "https://admin.example";
+delete process.env.DATABASE_URL;
 
-const { preflight, limitParties, RateLimitedError, resetRateLimits, clientIp, readConfig } = await import("../lib/guards");
+const { preflight, reserveSettlement, RateLimitedError, resetRateLimits, clientIp, readConfig } = await import("../lib/guards");
 const { NETWORKS, findAsset } = await import("../lib/networks");
 const { safeErrorMessage } = await import("../lib/redact");
 
@@ -175,24 +175,19 @@ await check("rate limits are per IP, not global", async () => {
   assert.equal(result.kind, "ok");
 });
 
-// No FACILITATOR_SECRET_KEY in this run, so the signer cannot be read. Settle
-// must refuse with a clear 503 rather than throw.
-// Counted only after a payment verifies. Counting claimed addresses in preflight
-// let anyone use up a chosen payer's or merchant's limit.
-await check("payer and merchant limits are separate from preflight", async () => {
-  resetRateLimits();
-  const payer = Keypair.random().publicKey();
-  limitParties(payer, MERCHANT);
-  limitParties(payer, MERCHANT);
-  assert.throws(() => limitParties(payer, MERCHANT), RateLimitedError);
-  limitParties(Keypair.random().publicKey(), MERCHANT);
-  assert.equal((await preflight({ ...base, ip: "198.51.100.70" })).kind, "ok");
-});
-
-await check("requests refused per IP do not use up the global limit", async () => {
-  resetRateLimits();
-  for (let i = 0; i < 1100; i += 1) await preflight({ ...base, ip: "198.51.100.71" });
-  assert.equal((await preflight({ ...base, ip: "198.51.100.72" })).kind, "ok");
+await check("a merchant over the daily limit is told whom to contact", async () => {
+  const giveBack = await reserveSettlement("testnet", MERCHANT);
+  await reserveSettlement("testnet", MERCHANT);
+  await assert.rejects(reserveSettlement("testnet", MERCHANT), (error: InstanceType<typeof RateLimitedError>) => {
+    assert.equal(error.reason, "daily_limit_reached");
+    assert.match(error.message, /Contact the administrator at https:\/\/admin\.example/);
+    assert.ok(error.retryAfter > 0 && error.retryAfter <= 86_400);
+    return true;
+  });
+  await reserveSettlement("testnet", MERCHANT_B);
+  await reserveSettlement("mainnet", MERCHANT);
+  await giveBack();
+  await reserveSettlement("testnet", MERCHANT);
 });
 
 /** A payload shaped like a real client's: one `transfer` call with a signed auth entry. */
@@ -245,69 +240,34 @@ await check("a payload with no usable payer is not bucketed under a junk key", (
   }
 });
 
-await check("signer keys are parsed strictly and never echoed", () => {
-  const [main, a, b] = [Keypair.random(), Keypair.random(), Keypair.random()];
-
-  const single = readKeys({ FACILITATOR_SECRET_KEY: ` "${main.secret()}" `, CHANNEL_SECRET_KEYS: "" });
+await check("the private key is parsed strictly and never echoed", () => {
+  const main = Keypair.random();
+  const single = readKeys({ FACILITATOR_PRIVATE_KEY: ` "${main.secret()}" `, CHANNEL_COUNT: "" });
   assert.equal(single.payer, main.publicKey());
-  assert.deepEqual(single.sources, [main.publicKey()], "without channels the fee payer is its own source");
-
-  const pooled = readKeys({
-    FACILITATOR_SECRET_KEY: main.secret(),
-    CHANNEL_SECRET_KEYS: `${a.secret()}, ${b.secret()},${a.secret()},`,
-  });
-  assert.deepEqual(pooled.sources, [a.publicKey(), b.publicKey()], "channels are trimmed and deduplicated");
+  assert.deepEqual(single.sources, [main.publicKey()], "without channels the main account is its own source");
 
   assert.throws(() => readKeys({}), /is not set/);
   const typo = `${main.secret().slice(0, -1)}!`;
   assert.throws(
-    () => readKeys({ FACILITATOR_SECRET_KEY: typo }),
+    () => readKeys({ FACILITATOR_PRIVATE_KEY: typo }),
     (error: Error) => !error.message.includes(typo.slice(0, 20)),
     "the message must not contain the key",
   );
+  for (const CHANNEL_COUNT of ["-1", "1.5", "many", "1001"]) {
+    assert.throws(() => readKeys({ FACILITATOR_PRIVATE_KEY: main.secret(), CHANNEL_COUNT }), /CHANNEL_COUNT/);
+  }
 });
 
-// ── Settlement queue ──────────────────────────────────────────────────────
-const { InFlight, SettleBusyError, SignerPool } = await import("../lib/settle-queue");
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-await check("no source account ever carries two settlements at once", async () => {
-  const pool = new SignerPool(["A", "B"], 1_000);
-  const active = new Set<string>();
-  let peak = 0;
-  await Promise.all(
-    Array.from({ length: 10 }, (_, i) =>
-      pool.run(async (address) => {
-        assert.ok(!active.has(address), `${address} was handed out twice`);
-        active.add(address);
-        peak = Math.max(peak, active.size);
-        await sleep(3);
-        active.delete(address);
-        if (i === 4) throw new Error("boom");
-      }).catch((error: Error) => assert.equal(error.message, "boom")),
-    ),
-  );
-  assert.equal(peak, 2, "both accounts should be used in parallel");
-});
-
-await check("a full queue gives up, and recovers", async () => {
-  const pool = new SignerPool(["A"], 10);
-  const slow = pool.run(() => sleep(40));
-  await assert.rejects(pool.run(async () => "never"), SettleBusyError);
-  await slow;
-  assert.equal(await pool.run(async (address) => address), "A", "a timed-out waiter must not swallow the account");
-});
-
-await check("one authorization cannot be settled twice at once", async () => {
-  const inFlight = new InFlight(10);
-  assert.equal(inFlight.claim("k"), true);
-  assert.equal(inFlight.claim("k"), false);
-  inFlight.release("k", false);
-  assert.equal(inFlight.claim("k"), true, "a failed settlement may be retried at once");
-  inFlight.release("k", true);
-  assert.equal(inFlight.claim("k"), false, "a settled one is held briefly");
-  await sleep(25);
-  assert.equal(inFlight.claim("k"), true, "and then forgotten; the chain refuses it from here");
+// These accounts hold real XLM on mainnet. If the derivation ever changes, they
+// are orphaned, so the first address for a known key is pinned.
+await check("channel accounts are derived from the private key, always the same ones", () => {
+  const key = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 1)).secret();
+  const at = (CHANNEL_COUNT: string) => readKeys({ FACILITATOR_PRIVATE_KEY: key, CHANNEL_COUNT });
+  const { payer, sources, secrets } = at("50");
+  assert.equal(new Set([payer, ...sources]).size, 51, "all distinct");
+  assert.deepEqual(at("3").sources, sources.slice(0, 3), "raising the count keeps the earlier accounts");
+  assert.equal(Keypair.fromSecret(secrets.get(sources[7]!)!).publicKey(), sources[7]);
+  assert.equal(sources[0], "GDEMCSZC7AVIJDOMILLIME4HDWROSGAYPGY4FWWNV4SQRXZD6SEVEQNY");
 });
 
 await check("amounts convert exactly, without floats", async () => {
@@ -327,14 +287,14 @@ await check("amounts convert exactly, without floats", async () => {
 await check("blank or unusable environment values fall back instead of disabling a guard", () => {
   const blank = readConfig({
     RATE_LIMIT_IP_PER_MIN: "",
-    RATE_LIMIT_GLOBAL_PER_MIN: "   ",
+    SETTLES_PER_SECOND: "   ",
     MIN_AMOUNT_BASE_UNITS: "",
     MAX_SETTLE_FEE_STROOPS: "",
     INCLUSION_FEE_STROOPS: "",
     MIN_SIGNER_BALANCE_XLM: "",
   });
-  assert.equal(blank.rateLimit.ip, 120);
-  assert.equal(blank.rateLimit.global, 1200);
+  assert.equal(blank.rateLimit.ip, 600);
+  assert.equal(blank.rateLimit.settlesPerSecond, 55);
   assert.equal(blank.minAmountBaseUnits, 100_000n);
   assert.equal(blank.maxSettleFeeStroops, 50_000);
   assert.equal(blank.inclusionFeeStroops, 1_000);
@@ -342,13 +302,13 @@ await check("blank or unusable environment values fall back instead of disabling
 
   const junk = readConfig({
     RATE_LIMIT_IP_PER_MIN: "abc",
-    RATE_LIMIT_PAYER_PER_MIN: "-5",
+    SETTLES_PER_MERCHANT_PER_DAY: "-5",
     MIN_AMOUNT_BASE_UNITS: "0.01",
     MAX_SETTLE_FEE_STROOPS: "0",
     MIN_SIGNER_BALANCE_XLM: "not-a-number",
   });
-  assert.equal(junk.rateLimit.ip, 120);
-  assert.equal(junk.rateLimit.payer, 30, "a negative limit must not read as off");
+  assert.equal(junk.rateLimit.ip, 600);
+  assert.equal(junk.rateLimit.settlesPerMerchantPerDay, 1_000, "a negative limit must not read as off");
   assert.equal(junk.minAmountBaseUnits, 100_000n);
   assert.equal(junk.maxSettleFeeStroops, 50_000, "a zero ceiling would reject every payment");
   assert.equal(junk.minSignerBalanceStroops, readConfig({}).minSignerBalanceStroops);
@@ -368,6 +328,8 @@ await check("a non-positive amount is rejected whatever the floor is set to", as
   }
 });
 
+// No FACILITATOR_PRIVATE_KEY in this run, so the signer cannot be read. Settle
+// must refuse with a clear 503 rather than throw.
 await check("settle refuses when the signer is unavailable", async () => {
   resetRateLimits();
   const result = await preflight({ ...base, phase: "settle", ip: "198.51.100.20" });
@@ -438,7 +400,7 @@ await check("error text is redacted before it can be stored or published", async
   );
   assert.ok(!safe.includes("API_KEY") && !safe.includes("rpc.example.io"), "RPC URL survived redaction");
   assert.ok(!safe.includes(transaction.slice(0, 60)), "signed XDR survived redaction");
-  assert.ok(!safe.includes(secret), "a secret key survived redaction");
+  assert.ok(!safe.includes(secret), "a private key survived redaction");
   assert.ok(safe.includes("<url>") && safe.includes("<blob>") && safe.includes("<secret>"), "redaction markers missing");
   assert.ok(!safe.includes("\n"), "newlines not collapsed");
   assert.ok(safeErrorMessage("x ".repeat(500)).length <= 300, "redacted message not length-capped");

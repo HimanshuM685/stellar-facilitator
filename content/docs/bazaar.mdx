@@ -82,7 +82,7 @@ Have your code call `/discovery/register` with one or more of your endpoints. Th
 <NetCode filename="register.ts">
 {`import { Keypair } from "@stellar/stellar-sdk";
 
-const merchant = Keypair.fromSecret(process.env.MERCHANT_SECRET_KEY!);
+const merchant = Keypair.fromSecret(process.env.MERCHANT_PRIVATE_KEY!);
 
 const registration = {
   payTo: merchant.publicKey(),
@@ -270,7 +270,7 @@ if (input.body !== undefined) {
   }
 }
 
-const signer = createEd25519Signer(process.env.AGENT_SECRET_KEY!, "{{caip2}}");
+const signer = createEd25519Signer(process.env.AGENT_PRIVATE_KEY!, "{{caip2}}");
 const fetchWithPayment = wrapFetchWithPaymentFromConfig(fetch, {
   schemes: [{ network: terms.network, client: new ExactStellarScheme(signer, { url: "{{rpc}}" }) }],
   spendControls: {

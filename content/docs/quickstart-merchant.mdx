@@ -14,7 +14,7 @@ Most wallets do this with an "Add asset" button. To do it in code:
 {`import { Asset, Keypair, Operation, rpc, TransactionBuilder } from "@stellar/stellar-sdk";
 
 const server = new rpc.Server("{{rpc}}");
-const merchant = Keypair.fromSecret(process.env.MERCHANT_SECRET_KEY!);
+const merchant = Keypair.fromSecret(process.env.MERCHANT_PRIVATE_KEY!);
 const usdc = new Asset("USDC", "{{usdcIssuer}}");
 
 const tx = new TransactionBuilder(await server.getAccount(merchant.publicKey()), {

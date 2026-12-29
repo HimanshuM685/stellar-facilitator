@@ -43,7 +43,10 @@ export async function GET(request: NextRequest) {
         };
       }),
     );
-    return NextResponse.json({ range, networks });
+    return NextResponse.json(
+      { range, networks },
+      { headers: { "Cache-Control": "public, s-maxage=30, stale-while-revalidate=60" } },
+    );
   } catch (error) {
     console.error("[api/stats]", (error as Error).message);
     return NextResponse.json({ error: "db_unavailable", message: "Could not read stats." }, { status: 503 });

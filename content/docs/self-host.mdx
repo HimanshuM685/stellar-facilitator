@@ -1,12 +1,23 @@
-If you need guaranteed capacity, your own limits, or you do not want a third party seeing your payment metadata, run it yourself. It is one Next.js app, with an optional Neon Postgres database.
+If you need guaranteed capacity, your own limits, or you do not want a third party seeing your payment metadata, run it yourself. It is one Next.js app and a Neon Postgres database.
 
 Your merchants' configuration changes by exactly one string: the facilitator URL.
 
 ## What you need
 
 - Node 22.12 or newer, and pnpm
-- A Stellar account with XLM on each network you enable. **Its key signs transactions, so treat it as a hot wallet.**
-- Optionally, a [Neon](https://neon.tech) Postgres database for the log and the Bazaar. Other Postgres hosts do not work, because we use Neon's HTTP driver. Without one, payments still settle.
+- A Stellar account with XLM on each network you enable. **Its private key signs transactions, so treat it as a hot wallet.**
+- A [Neon](https://neon.tech) Postgres database. Other Postgres hosts do not work, because we use Neon's HTTP driver. For local development you can leave it out.
+
+## Private and public keys
+
+A Stellar account has two keys:
+
+| | Starts with | Who may see it |
+| --- | --- | --- |
+| **Public key**, also the account's address | `G` | Everyone |
+| **Private key**, which Stellar's own tools call the "secret key" | `S` | Only your server |
+
+You set one private key, `FACILITATOR_PRIVATE_KEY`. The public key and every [channel account](#channel-accounts) are worked out from it.
 
 ## Setup on Testnet
 
@@ -18,52 +29,97 @@ pnpm verify-assets       # proves the USDC addresses against both live networks
 pnpm dev
 ```
 
-`setup-testnet` keeps keys that already exist, so it is safe to run again and is how you recover from a Testnet reset. **Generate separate keys for mainnet.** A file created for testing is not where a production key should come from.
+`setup-testnet` keeps keys that already exist, so it is safe to run again and is how you recover from a Testnet reset. **Generate a separate key for mainnet.** A file created for testing is not where a production key should come from.
 
 ## Environment
 
-Only the first variable is required.
-
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `FACILITATOR_SECRET_KEY` | **required** | Pays every fee, on both networks. `S…`, 56 characters. |
-| `CHANNEL_SECRET_KEYS` | none | Comma-separated. One settlement at a time per key. See [below](#channel-accounts). |
-| `DATABASE_URL` | none | Neon Postgres only. Tables are created on first use. |
+| `FACILITATOR_PRIVATE_KEY` | **required** | Pays every fee, on both networks. `S…`, 56 characters. |
+| `DATABASE_URL` | **required in production** | Neon Postgres. Tables are created on first use. |
+| `CHANNEL_COUNT` | `0` | How many settlements can run at once, up to 1,000. See [below](#channel-accounts). |
 | `MAINNET_ENABLED` | `false` | Must be exactly `true` to settle on mainnet. |
-| `RPC_URL_TESTNET`, `RPC_URL_MAINNET` | public RPCs | Use a provider for mainnet. |
-| `HORIZON_URL_TESTNET`, `HORIZON_URL_MAINNET` | SDF's Horizon | Used only to estimate ledger closing time. |
+| `RPC_URL_MAINNET`, `RPC_URL_TESTNET` | public RPCs | Mainnet needs a provider in production. `/health` reports `degraded` without one. |
+| `HORIZON_URL_MAINNET`, `HORIZON_URL_TESTNET` | SDF's Horizon | Used only to estimate ledger closing time. |
 | `NEXT_PUBLIC_FACILITATOR_URL` | `http://localhost:3000` | Your public origin. Appears in the docs' snippets. |
 | `NEXT_PUBLIC_DEFAULT_NETWORK` | `testnet` | Which network the site opens on. |
+| `ADMIN_CONTACT` | none | Email address or link shown to a merchant over the daily limit. It is public. |
+| `SETTLES_PER_SECOND` | `55` | For the whole service. `0` turns it off. |
+| `SETTLES_PER_MERCHANT_PER_DAY` | `1000` | Per `payTo` address, reset at 00:00 UTC. `0` turns it off. |
+| `RATE_LIMIT_IP_PER_MIN` | `600` | Requests to `/verify` and `/settle`, counted per server instance. `0` turns it off. |
+| `CLIENT_IP_HEADER` | `x-forwarded-for` | The header your proxy writes the caller's address in. See [below](#client-ip). |
 | `MIN_AMOUNT_BASE_UNITS` | `100000` | Smallest payment, 0.01 USDC. |
 | `MAX_SETTLE_FEE_STROOPS` | `50000` | Most one settlement may cost, 0.005 XLM. |
 | `INCLUSION_FEE_STROOPS` | `1000` | Our bid for ledger space, on top of the resource fee. Raise it if settlements stall when the network is busy. |
 | `MIN_SIGNER_BALANCE_XLM` | `1` | Spendable XLM below which `/settle` returns 503. |
-| `CLIENT_IP_HEADER` | `x-forwarded-for` | The header your proxy writes the caller's address in. See [below](#client-ip). |
-| `RATE_LIMIT_IP_PER_MIN` | `120` | `0` turns a limit off. |
-| `RATE_LIMIT_PAYER_PER_MIN` | `30` | |
-| `RATE_LIMIT_PAYTO_PER_MIN` | `120` | |
-| `RATE_LIMIT_GLOBAL_PER_MIN` | `1200` | |
 | `BAZAAR_ALLOW_PRIVATE_TARGETS` | `false` | Development only. Lets `/discovery/register` fetch private addresses that are otherwise refused. Never set it on a public deployment. |
 
 ## Channel accounts
 
-With only `FACILITATOR_SECRET_KEY`, settlements run one after another: about ten a minute. [Why](/docs/how-it-works#one-sequence-number-per-account).
+A Stellar account can carry one settlement at a time, and each takes five to seven seconds. [Why](/docs/how-it-works#one-sequence-number-per-account). With `CHANNEL_COUNT=0` the main account does them all, about ten a minute. Each channel account allows one more at the same time.
 
-Each key in `CHANNEL_SECRET_KEYS` allows one more at the same time. A channel account:
+```bash
+pnpm setup-channels --network=testnet          # shows what it would create, and the cost
+pnpm setup-channels --network=testnet --yes    # creates them
+```
 
-- has to exist on every network you enable, which takes 1 XLM of reserve
-- never pays a fee; the main account does, through a fee bump
-- needs no USDC and no trustline
-- should be used for nothing else, or its sequence number will move under you
+- They are derived from your private key, so there is nothing else to store.
+- Each one holds 1 XLM, the minimum an account must have. It is not spent.
+- They never pay a fee. The main account does, through a fee bump.
+- To go faster, raise `CHANNEL_COUNT`, run the command again, and redeploy. Existing accounts are kept.
 
-If one is missing on a network, `/health` reports `degraded` and says so.
+| Channels | Settlements per second, roughly | XLM held |
+| --- | --- | --- |
+| 20 | 3 | 20 |
+| 50 | 8 | 50 |
+| 400 | 60 | 400 |
+
+Your RPC has to keep up: one settlement makes roughly 15 calls. The public mainnet endpoint allows 60 calls per 10 seconds.
+
+If you change `FACILITATOR_PRIVATE_KEY`, the channel accounts change with it. **Keep the old key until you have recovered the XLM they hold.**
+
+## Deploying to Vercel
+
+1. Create a Neon database in the same region as your Vercel functions.
+2. In the Vercel project, set `FACILITATOR_PRIVATE_KEY`, `DATABASE_URL`, `CHANNEL_COUNT`, `NEXT_PUBLIC_FACILITATOR_URL` and `ADMIN_CONTACT`. Mark the first two as sensitive.
+3. Run `pnpm setup-channels --network=testnet --yes` from your machine with the same private key and count.
+4. Deploy, then open `/health`. It should say `ok`, with `parallelSettles` equal to your channel count.
+5. Run `pnpm smoke --url=https://your-domain`.
+
+Any number of instances can share the key, because they coordinate through the database. Without `DATABASE_URL`, a production deployment refuses to settle. If the database goes down, `/settle` returns `503 store_unavailable` and broadcasts nothing, while `/verify` keeps working.
+
+The per-IP limit is counted per instance. For an exact one, add a rate-limit rule for `/verify` and `/settle` in the Vercel Firewall. The `NEXT_PUBLIC_*` variables are inlined at build time, so changing them needs a redeploy.
+
+It also runs anywhere Node does, with `pnpm build && pnpm start` behind a reverse proxy.
+
+### Turning on mainnet
+
+1. Put a **new** private key in production, never the one from Testnet. Fund its account with a small amount of XLM.
+2. Set `RPC_URL_MAINNET` to a paid provider.
+3. Run `pnpm verify-assets`, then `pnpm setup-channels --network=mainnet`, and again with `--yes`.
+4. Set `MAINNET_ENABLED=true` and redeploy.
+5. Run `pnpm smoke --network=mainnet --url=https://your-domain`. It spends 0.01 USDC.
+6. Set an alert on `/health` and on the fee account's balance before you announce it.
+
+### Client IP
+
+Rate limiting reads the caller's address from one header, `CLIENT_IP_HEADER`, and ignores every other. The default is `x-forwarded-for`, or `x-vercel-forwarded-for` on Vercel. Behind Cloudflare set it to `cf-connecting-ip`, on Fly to `fly-client-ip`. Pick a header your proxy **overwrites**: if it only appends to what the caller sent, the caller chooses their own address and the limit does nothing.
+
+## Raising a merchant's limit
+
+```bash
+pnpm approve GMERCHANT... 5000       # 5,000 settlements a day
+pnpm approve GMERCHANT... default    # back to the default
+pnpm approve                         # list everyone approved
+```
+
+It writes to the database in `DATABASE_URL` and applies at once. `0` blocks a merchant.
 
 ## Checking it works
 
-Three checks, cheapest first. Each fails loudly rather than warning.
-
 ```bash
-pnpm test            # guards, key parsing, the queue: no network needed
+pnpm test            # guards, keys, the settlement flow: no network needed
+pnpm test:db         # the settlement flow against your database
 pnpm verify-assets   # USDC on both live networks
 pnpm smoke           # a real payment, against a running instance
 ```
@@ -78,48 +134,30 @@ pnpm smoke           # a real payment, against a running instance
 
 | Variable | Notes |
 | --- | --- |
-| `SMOKE_PAYER_SECRET_KEY` | An account holding USDC |
-| `SMOKE_PAY_TO` | Where the payment lands. Must differ from the payer. Or set `SMOKE_MERCHANT_SECRET_KEY` and it is derived. |
+| `SMOKE_PAYER_PRIVATE_KEY` | An account holding USDC |
+| `SMOKE_PAY_TO` | Where the payment lands. Must differ from the payer. Or set `SMOKE_MERCHANT_PRIVATE_KEY` and it is derived. |
 
 ```bash
-pnpm smoke
-pnpm smoke --parallel=3
+pnpm smoke --parallel=10
 pnpm smoke --network=mainnet --url=https://facilitator.example
 ```
 
 The last one spends real USDC.
 
-## Deploying
-
-### A long-lived process: Railway, Fly, a VM
-
-`pnpm build && pnpm start` behind a reverse proxy, as **one instance**. The settlement queue, the duplicate check and the rate limits all live in process memory, so this is the deployment the defaults assume.
-
-### Vercel and other serverless platforms
-
-It runs, with two caveats that follow from having many small instances:
-
-- **Rate limits are looser than configured**, because each instance counts separately.
-- **Settlements can collide.** Two instances may use the same source account at the same moment. One gets `settle_exact_stellar_transaction_submission_failed`, or a payment that was sent twice costs you a second fee. A payment is never taken twice, because the network enforces the nonce.
-
-Under real load, use a long-lived process. The `NEXT_PUBLIC_*` variables are inlined at build time, so changing them needs a redeploy.
-
-### Client IP
-
-Rate limiting reads the caller's address from one header, `CLIENT_IP_HEADER`, and ignores every other. The default is `x-forwarded-for`, or `x-vercel-forwarded-for` on Vercel. Behind Cloudflare set it to `cf-connecting-ip`, on Fly to `fly-client-ip`. Pick a header your proxy **overwrites**: if it only appends to what the caller sent, the caller chooses their own address and the limit does nothing. Per-payer and per-merchant limits do not depend on any header.
-
 ## Operating it
 
 - Watch `/health`. It returns `503` when degraded.
 - Watch `spendableXlm` and top up the fee account. The channel accounts do not drain.
-- A transaction that is never included holds its source account until the merchant's `maxTimeoutSeconds` has passed. If you see `settle_busy` with little traffic, look at `INCLUSION_FEE_STROOPS` and at merchants with long timeouts (the most we accept is 300).
+- Watch `freeNow`. If it is often near zero, raise `CHANNEL_COUNT`.
+- Every settlement writes one JSON line to the server log, with its result, time and fee.
+- A transaction that is never included holds its channel until it expires. If you see `settle_busy` with little traffic, look at `INCLUSION_FEE_STROOPS`, your RPC, and merchants with long timeouts (the most we accept is 300 seconds).
 - Your accounts are public in `/supported`, so anyone can audit your fee spending on the explorer, including you.
 
 ## Security notes
 
 - The keys only pay fees and lend sequence numbers. They cannot move customer funds: the recipient and amount are fixed in the payer's signature.
-- There is no daily budget. **The most anyone can make you spend is the XLM in the fee account**, so keep only what you are willing to lose there.
-- Authorizations and nonces are never written to the database. Error text is stripped of RPC URLs, secret keys and transaction data before it is stored or returned.
+- **There is no total daily budget.** Someone using many merchant addresses can get around the per-merchant limit. The most anyone can make you spend is the XLM in the fee account, so keep only what you are willing to lose there.
+- Authorizations and nonces are never written to the database, only a hash. Error text is stripped of RPC URLs, private keys and transaction data before it is stored or returned.
 - Keep the asset allowlist tight. The realistic attack on an open relayer is wasting its fees.
 
 ## Running without the website

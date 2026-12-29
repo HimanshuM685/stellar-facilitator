@@ -141,7 +141,8 @@ Per-network state. Returns `200` when healthy and `503` when degraded, so it wor
       "status": "ok",
       "ledger": 1234567,
       "spendableXlm": "9998.9",
-      "parallelSettles": 3,
+      "parallelSettles": 50,
+      "freeNow": 48,
       "minSettlesLeft": 1999780
     },
     {
@@ -157,12 +158,13 @@ Per-network state. Returns `200` when healthy and `503` when degraded, so it wor
 | Field | Meaning |
 | --- | --- |
 | `signer` | The account that pays every fee |
-| `status` | `ok`, `degraded` (RPC unreachable, an account missing, or too little XLM) or `disabled` (mainnet settlement switched off) |
+| `status` | `ok`, `degraded` (RPC or database unreachable, no channel accounts, too little XLM, or mainnet on a public RPC) or `disabled` (mainnet settlement switched off) |
 | `detail` | Why, when the status is not `ok` |
 | `spendableXlm` | What the fee payer can spend. Its account reserve is already subtracted. |
 | `parallelSettles` | How many settlements can run at the same time |
+| `freeNow` | How many more could start right now |
 | `minSettlesLeft` | `spendableXlm` divided by the fee ceiling. The real number is higher, because normal fees are below the ceiling. |
-| `db` | The payment log's database. Settlement works without it, so it does not affect `status`. |
+| `db` | `ok`, `unreachable`, or `not configured` (local development only) |
 
 The answer is cached for 10 seconds.
 
@@ -304,8 +306,8 @@ Verdicts about a payment come back with `200` and `isValid: false` or `success: 
 | `unsupported_asset` | Token not allowlisted on that network |
 | `invalid_amount` | `amount` was not a positive integer string |
 | `amount_below_minimum` | Under 0.01 USDC |
-| `duplicate_settlement` | This authorization is being settled, or was in the last minute |
-| `settlement_unconfirmed` | Broadcast, but we could not confirm the result. It may have gone through: check `transaction` before retrying. |
+| `duplicate_settlement` | This authorization is being settled, or was already settled |
+| `settlement_unconfirmed` | Broadcast, but we could not confirm the result. It may have gone through. **Send the same payment to `/settle` again**: once it is confirmed, you get the success, one time only. |
 
 **From `@x402/stellar`, on verify**
 
@@ -335,8 +337,10 @@ Verdicts about a payment come back with `200` and `isValid: false` or `success: 
 | --- | --- | --- |
 | `400` | `bad_request` | Malformed body, a `payTo` that is not a Stellar address, `maxTimeoutSeconds` outside 10 to 300, or a transaction with ledger bounds or other preconditions |
 | `400` | `unsupported_network` | Network not served |
-| `429` | `rate_limited` | Over a per-IP, per-payer, per-merchant or global limit |
+| `429` | `rate_limited` | Too many requests from one IP, or the service is at its settlement rate |
+| `429` | `daily_limit_reached` | This merchant has had its settlements for today. The message says whom to contact for more. `Retry-After` runs to 00:00 UTC. |
 | `503` | `settle_busy` | Every settlement account was occupied. `Retry-After: 5`. |
+| `503` | `store_unavailable` | Our database is down, so settlement is paused. `Retry-After: 30`. |
 | `503` | `mainnet_disabled` | Mainnet settlement is off. `Retry-After: 3600`. |
 | `503` | `signer_balance_low` | Our XLM is below the operating floor. `Retry-After: 300`. |
 | `503` | `signer_unavailable` | Signer key or RPC unavailable. `Retry-After: 30`. |

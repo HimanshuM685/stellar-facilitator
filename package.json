@@ -14,8 +14,11 @@
     "migrate": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/migrate.ts",
     "verify-assets": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/verify-assets.ts",
     "setup-testnet": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/setup-testnet.ts",
+    "setup-channels": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/setup-channels.ts",
+    "approve": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/approve.ts",
     "smoke": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/smoke.ts",
-    "test": "tsx scripts/guards.test.ts"
+    "test": "tsx scripts/guards.test.ts && tsx scripts/settle.test.ts",
+    "test:db": "tsx --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/settle.test.ts --db"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.2.0",

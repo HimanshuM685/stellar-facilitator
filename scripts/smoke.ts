@@ -5,15 +5,19 @@
  *   pnpm smoke
  *   pnpm smoke --parallel=3
  *   pnpm smoke --network=mainnet --url=https://facilitator.example
+ *   pnpm smoke --parallel=20 --url=http://localhost:3001,http://localhost:3002
+ *
+ * Several URLs are treated as instances of one facilitator and share the payments
+ * between them, which shows that they coordinate.
  *
  * The payload is built with the same @x402/stellar client a real agent uses, then
  * posted straight to /verify and /settle, so this exercises the facilitator
  * itself rather than any particular merchant integration.
  *
  * Required (`pnpm setup-testnet` creates all of it except the USDC):
- *   SMOKE_PAYER_SECRET_KEY     an account holding USDC
+ *   SMOKE_PAYER_PRIVATE_KEY     an account holding USDC
  *   SMOKE_PAY_TO               where the payment lands, or
- *   SMOKE_MERCHANT_SECRET_KEY  the account to derive it from
+ *   SMOKE_MERCHANT_PRIVATE_KEY  the account to derive it from
  */
 
 import assert from "node:assert/strict";
@@ -35,18 +39,21 @@ const net: NetworkKey = network;
 const { caip2, name: networkName, assets } = NETWORKS[net];
 const asset = assets[0]!;
 
-const baseUrl = arg("url", process.env.NEXT_PUBLIC_FACILITATOR_URL || "http://localhost:3000").replace(/\/$/, "");
+const urls = arg("url", process.env.NEXT_PUBLIC_FACILITATOR_URL || "http://localhost:3000")
+  .split(",")
+  .map((u) => u.replace(/\/$/, ""));
+const baseUrl = urls[0]!;
 const amount = BigInt(arg("amount", "100000"));
 const parallel = Number(arg("parallel", "1"));
 assert.ok(Number.isInteger(parallel) && parallel >= 1, "--parallel must be a positive integer");
 const total = amount * BigInt(parallel);
 
-const secret = process.env.SMOKE_PAYER_SECRET_KEY;
-assert.ok(secret, "SMOKE_PAYER_SECRET_KEY is not set (run pnpm setup-testnet)");
+const secret = process.env.SMOKE_PAYER_PRIVATE_KEY;
+assert.ok(secret, "SMOKE_PAYER_PRIVATE_KEY is not set (run pnpm setup-testnet)");
 const payer = Keypair.fromSecret(secret).publicKey();
-const merchantSecret = process.env.SMOKE_MERCHANT_SECRET_KEY;
+const merchantSecret = process.env.SMOKE_MERCHANT_PRIVATE_KEY;
 const payTo = process.env.SMOKE_PAY_TO || (merchantSecret && Keypair.fromSecret(merchantSecret).publicKey());
-assert.ok(isStellarAddress(payTo), "Set SMOKE_PAY_TO or SMOKE_MERCHANT_SECRET_KEY");
+assert.ok(isStellarAddress(payTo), "Set SMOKE_PAY_TO or SMOKE_MERCHANT_PRIVATE_KEY");
 // A self-payment nets to zero and would pass every assertion while proving nothing.
 assert.notEqual(payTo, payer, "the payee must differ from the payer; paying yourself proves nothing");
 
@@ -57,10 +64,10 @@ console.log(`network     ${networkName} (${caip2})`);
 console.log(`payer       ${payer}`);
 console.log(`payTo       ${payTo}`);
 console.log(`amount      ${usdc(amount)}${parallel > 1 ? ` x ${parallel}, at once` : ""}`);
-console.log(`facilitator ${baseUrl}\n`);
+console.log(`facilitator ${urls.join(" and ")}\n`);
 
-const post = async (path: string, body: unknown) => {
-  const response = await fetch(`${baseUrl}${path}`, {
+const post = async (path: string, body: unknown, instance = 0) => {
+  const response = await fetch(`${urls[instance % urls.length]}${path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
@@ -146,8 +153,8 @@ for (const [what, change] of [
 
 const started = Date.now();
 const [duplicates, rest] = await Promise.all([
-  Promise.all([post("/settle", body(payloads[0]!)), post("/settle", body(payloads[0]!))]),
-  Promise.all(payloads.slice(1).map((p) => post("/settle", body(p)))),
+  Promise.all([post("/settle", body(payloads[0]!)), post("/settle", body(payloads[0]!), 1)]),
+  Promise.all(payloads.slice(1).map((p, i) => post("/settle", body(p), i))),
 ]);
 const elapsed = Date.now() - started;
 
@@ -163,7 +170,7 @@ for (const result of settled) {
 }
 console.log(`ok  ${settled.length} payment(s) confirmed in ${elapsed}ms`);
 
-const replay = await post("/settle", body(payloads[0]!));
+const replay = await post("/settle", body(payloads[0]!), 1);
 assert.equal(replay.body.success, false, "a settled authorization was accepted again");
 console.log(`ok  replaying it is refused (${replay.body.errorReason})`);
 
@@ -181,7 +188,7 @@ console.log(`ok  the facilitator paid ${xlm(fees)} in fees (${xlm(fees / BigInt(
 
 /* 7. And it should be in the public log, when there is one. */
 
-const logs = await fetch(`${baseUrl}/api/logs?network=${net}&limit=50`);
+const logs = await fetch(`${baseUrl}/api/logs?network=${net}&limit=200`);
 if (logs.status === 503) {
   console.log("--  payment log not checked: no database is configured");
 } else {

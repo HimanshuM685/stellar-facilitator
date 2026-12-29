@@ -42,6 +42,42 @@ export const schemaFor = (table: string): string[] => [
 ];
 
 /**
+ * State shared by every server instance: see lib/coordinator.ts. Keys are hashes
+ * or addresses; no authorization, nonce or private key is stored.
+ */
+export const coordinatorSchema: string[] = [
+  `create table if not exists stellar_channels (
+    network       text        not null,
+    address       text        not null,
+    token         text,
+    leased_until  timestamptz not null default now(),
+    primary key (network, address)
+  )`,
+  `create table if not exists stellar_claims (
+    key          text        primary key,
+    fingerprint  text        not null,
+    token        text        not null,
+    status       text        not null check (status in ('active', 'sent', 'unconfirmed', 'done')),
+    tx_hash      text,
+    valid_until  timestamptz,
+    updated_at   timestamptz not null default now(),
+    expires_at   timestamptz not null
+  )`,
+  `create index if not exists stellar_claims_expires_idx on stellar_claims (expires_at)`,
+  `create table if not exists stellar_counters (
+    key         text        primary key,
+    count       integer     not null,
+    expires_at  timestamptz not null
+  )`,
+  `create index if not exists stellar_counters_expires_idx on stellar_counters (expires_at)`,
+  `create table if not exists stellar_merchant_limits (
+    pay_to       text        primary key,
+    daily_limit  integer     not null check (daily_limit >= 0),
+    updated_at   timestamptz not null default now()
+  )`,
+];
+
+/**
  * Bazaar catalog — network-independent, applied once.
  *
  * A merchant is a pay-to address. Endpoints are listed only while `status` is

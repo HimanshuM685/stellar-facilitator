@@ -4,7 +4,8 @@
  * @x402/stellar.
  */
 
-import { Address, Asset, Keypair, rpc, scValToNative, StrKey, Transaction } from "@stellar/stellar-sdk";
+import { createHmac } from "node:crypto";
+import { Address, Asset, Keypair, rpc, scValToNative, StrKey, Transaction, xdr } from "@stellar/stellar-sdk";
 import { createEd25519Signer, type FacilitatorStellarSigner } from "@x402/stellar";
 import { NETWORK_KEYS, NETWORKS, type AssetDef, type NetworkKey } from "./networks";
 
@@ -26,7 +27,7 @@ export function rpcFor(net: NetworkKey): rpc.Server {
   let server = servers.get(net);
   if (!server) {
     const { url } = rpcConfigFor(net);
-    server = new rpc.Server(url, { allowHttp: url.startsWith("http://") });
+    server = new rpc.Server(url, { allowHttp: url.startsWith("http://"), timeout: 15_000 });
     servers.set(net, server);
   }
   return server;
@@ -44,44 +45,54 @@ export const isStellarAddress = (value: unknown): value is string =>
 const clean = (raw: string) => raw.trim().replace(/^["']|["']$/g, "").trim();
 
 /** Never puts the offending value in the message: it may be a real key with a typo. */
-function parseSecret(raw: string, name: string): string {
+function parsePrivateKey(raw: string, name: string): string {
   const secret = clean(raw);
   if (!StrKey.isValidEd25519SecretSeed(secret)) {
-    throw new Error(`${name} must be a Stellar secret key: 56 characters starting with S`);
+    throw new Error(`${name} must be a Stellar private key: 56 characters starting with S`);
   }
   return secret;
 }
 
 export type FacilitatorKeys = {
-  /** Pays every fee. */
+  /** Public key of the main account, which pays every fee. */
   payer: string;
   /**
    * Accounts whose sequence numbers settlements consume, one settlement at a
-   * time each. Just the fee payer unless CHANNEL_SECRET_KEYS is set.
+   * time each. Just the main account unless CHANNEL_COUNT is set.
    */
   sources: string[];
+  /** Private keys by public key. */
   secrets: Map<string, string>;
 };
 
+const MAX_CHANNELS = 1_000;
+
+/**
+ * Channel account `index` of a facilitator. Derived from its private key, so there
+ * is one key to keep and the channels can always be recovered from it. HMAC is one
+ * way: a leaked channel key reveals neither the main key nor the other channels.
+ */
+export const channelKeypair = (main: Keypair, index: number): Keypair =>
+  Keypair.fromRawEd25519Seed(
+    createHmac("sha256", main.rawSecretKey()).update(`stellar-facilitator/channel/${index}`).digest(),
+  );
+
 /** Pure over its input so the parsing rules are testable. */
 export function readKeys(env: Record<string, string | undefined>): FacilitatorKeys {
-  const raw = env.FACILITATOR_SECRET_KEY;
-  if (!raw?.trim()) throw new Error("FACILITATOR_SECRET_KEY is not set");
-  const main = parseSecret(raw, "FACILITATOR_SECRET_KEY");
-  const payer = Keypair.fromSecret(main).publicKey();
-  const secrets = new Map([[payer, main]]);
+  const raw = env.FACILITATOR_PRIVATE_KEY;
+  if (!raw?.trim()) throw new Error("FACILITATOR_PRIVATE_KEY is not set");
+  const main = Keypair.fromSecret(parsePrivateKey(raw, "FACILITATOR_PRIVATE_KEY"));
+  const payer = main.publicKey();
+  const secrets = new Map([[payer, main.secret()]]);
 
-  const channels = clean(env.CHANNEL_SECRET_KEYS ?? "")
-    .split(",")
-    .filter((s) => s.trim())
-    .map((s) => {
-      const secret = parseSecret(s, "Each entry in CHANNEL_SECRET_KEYS");
-      const address = Keypair.fromSecret(secret).publicKey();
-      secrets.set(address, secret);
-      return address;
-    });
+  const count = Number(clean(env.CHANNEL_COUNT ?? "") || 0);
+  if (!Number.isInteger(count) || count < 0 || count > MAX_CHANNELS) {
+    throw new Error(`CHANNEL_COUNT must be a whole number from 0 to ${MAX_CHANNELS}`);
+  }
+  const channels = Array.from({ length: count }, (_, i) => channelKeypair(main, i));
+  for (const channel of channels) secrets.set(channel.publicKey(), channel.secret());
 
-  return { payer, sources: channels.length > 0 ? [...new Set(channels)] : [payer], secrets };
+  return { payer, sources: count > 0 ? channels.map((c) => c.publicKey()) : [payer], secrets };
 }
 
 let cachedKeys: FacilitatorKeys | undefined;
@@ -126,6 +137,20 @@ async function orNull<T>(read: Promise<T>): Promise<T | null> {
 /** Total XLM in stroops, or null when the account does not exist on this network. */
 export async function xlmBalance(net: NetworkKey, address: string): Promise<bigint | null> {
   return (await orNull(rpcFor(net).getAccountEntry(address)))?.balance ?? null;
+}
+
+/** Which of these accounts exist on this network. The RPC takes 200 keys at a time. */
+export async function existingAccounts(net: NetworkKey, addresses: string[]): Promise<Set<string>> {
+  const found = new Set<string>();
+  for (let i = 0; i < addresses.length; i += 200) {
+    const keys = addresses
+      .slice(i, i + 200)
+      .map((a) => xdr.LedgerKey.account(new xdr.LedgerKeyAccount({ accountId: Keypair.fromPublicKey(a).xdrAccountId() })));
+    for (const { val } of (await rpcFor(net).getLedgerEntries(...keys)).entries) {
+      if (val.type === "account") found.add(StrKey.encodeEd25519PublicKey(val.account.accountId.ed25519.toBytes()));
+    }
+  }
+  return found;
 }
 
 /** Token balance in base units, or null when a `G…` account has no trustline (or does not exist). */

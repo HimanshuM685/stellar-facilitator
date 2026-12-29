@@ -9,6 +9,7 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { TransactionBuilder } from "@stellar/stellar-sdk";
 import { x402Facilitator } from "@x402/core/facilitator";
 import type {
   PaymentPayload,
@@ -17,13 +18,15 @@ import type {
   SupportedKind,
   SupportedResponse,
 } from "@x402/core/types";
+import type { FacilitatorStellarSigner } from "@x402/stellar";
 import { ExactStellarScheme } from "@x402/stellar/exact/facilitator";
 import { background, recordSettle } from "./bazaar";
 import { facilitatorKeys, readAuthorization, rpcConfigFor, rpcFor, signerFor } from "./chain";
+import { digest, store, sweep } from "./coordinator";
 import { logPayment } from "./db";
-import { config, limitParties } from "./guards";
+import { config, reserveSettlement } from "./guards";
 import { findAsset, NETWORK_KEYS, NETWORKS, networkByCaip2, type NetworkKey } from "./networks";
-import { InFlight, SignerPool } from "./settle-queue";
+import { runSettlement, type OnSigned, type TxOutcome } from "./settle";
 
 /** Origin and path only: the log is public, and a query string can hold personal data. */
 export function publicResource(raw: unknown): string | null {
@@ -61,32 +64,55 @@ async function feeCharged(net: NetworkKey, txHash: string): Promise<string | nul
   }
 }
 
-/** The source account `settlePayment` leased for the settlement running now. */
-const leased = new AsyncLocalStorage<string>();
+/** The source account leased for the settlement running now, and who to tell when it is signed. */
+const current = new AsyncLocalStorage<{ address: string; onSigned: OnSigned }>();
+
+/**
+ * Reports the hash of what it signs before the library can send it. SettleResponse
+ * carries the hash only once an RPC node has answered, which is too late if this
+ * process dies, or if the answer to sending is lost.
+ */
+function reporting(net: NetworkKey, signer: FacilitatorStellarSigner): FacilitatorStellarSigner {
+  return {
+    ...signer,
+    signTransaction: async (xdr, options) => {
+      const signed = await signer.signTransaction(xdr, options);
+      const context = current.getStore();
+      if (!signed.error && context) {
+        const tx = TransactionBuilder.fromXdr(signed.signedTxXdr, NETWORKS[net].passphrase);
+        const { timeBounds } = "innerTransaction" in tx ? tx.innerTransaction : tx;
+        await context.onSigned(Buffer.from(tx.hash()).toString("hex"), Number(timeBounds!.maxTime));
+      }
+      return signed;
+    },
+  };
+}
 
 function build(net: NetworkKey): x402Facilitator {
   // Advertise the Bazaar discovery extension in /supported; the catalog itself is lib/bazaar.ts.
   const facilitator = new x402Facilitator().registerExtension({ key: "bazaar" });
   const keys = facilitatorKeys();
+  // With channel accounts, they lend their sequence numbers and the main account
+  // pays through a fee bump, so only one address needs topping up. The fee bump is
+  // then the last signature, and its hash is the one that is submitted.
+  const bumped = !keys.sources.includes(keys.payer);
+  const signerOf = (address: string) => signerFor(net, address);
 
   return facilitator.register(
     NETWORKS[net].caip2,
     new ExactStellarScheme(
-      keys.sources.map((address) => signerFor(net, address)),
+      keys.sources.map((address) => (bumped ? signerOf(address) : reporting(net, signerOf(address)))),
       {
         rpcConfig: rpcConfigFor(net),
         maxTransactionFeeStroops: config.maxSettleFeeStroops,
         inclusionFeeStroops: config.inclusionFeeStroops,
         // Not the default round-robin: that ignores whether an account already
         // has a transaction in flight.
-        selectSigner: (addresses) => leased.getStore() ?? addresses[0]!,
-        // With channel accounts, they lend their sequence numbers and the main
-        // key pays through a fee bump, so only one address needs topping up.
-        feeBumpSigner: keys.sources.includes(keys.payer) ? undefined : signerFor(net, keys.payer),
+        selectSigner: (addresses) => current.getStore()?.address ?? addresses[0]!,
+        feeBumpSigner: bumped ? reporting(net, signerOf(keys.payer)) : undefined,
       },
     ),
   );
-
 }
 
 const instances = new Map<NetworkKey, x402Facilitator>();
@@ -102,120 +128,101 @@ export function facilitatorFor(net: NetworkKey): x402Facilitator {
 
 /** Long enough for a few settlements ahead of us, short enough that the authorization is still valid. */
 const MAX_QUEUE_WAIT_MS = 20_000;
-/** How long a settled nonce is remembered here; after that the chain itself refuses it. */
-const SETTLED_HOLD_MS = 60_000;
-
-const pools = new Map<NetworkKey, SignerPool>();
-const inFlight = new InFlight(SETTLED_HOLD_MS);
-
+/** Usually under two seconds. Shorter than the 60-second lease on the source account. */
+const PREPARE_MS = 20_000;
 /**
- * What became of a transaction that was sent but not seen to confirm. "unknown"
- * means it may still have landed, or may yet.
+ * Always answer within this. Vercel ends a function at 300 seconds, and a merchant
+ * may allow a payment that long, so the wait is ours to cut short.
  */
-async function lookUp(net: NetworkKey, txHash: string): Promise<"success" | "failed" | "unknown"> {
+const SETTLE_DEADLINE_MS = 240_000;
+
+async function lookUp(net: NetworkKey, txHash: string): Promise<TxOutcome> {
+  let outcome: TxOutcome = "unknown";
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 1_000));
     try {
       const { status } = await rpcFor(net).getTransaction(txHash);
       if (status === "SUCCESS") return "success";
       if (status === "FAILED") return "failed";
+      outcome = "missing";
     } catch {
       // The RPC node may be back on the next attempt.
+      outcome = "unknown";
     }
   }
-  return "unknown";
+  return outcome;
 }
 
 /**
  * Settles a payment on a source account nothing else is using. Throws
- * `SettleBusyError` when none frees up in time, and `RateLimitedError` when the
- * payer or merchant is over their limit.
+ * `SettleBusyError` when none frees up in time, `RateLimitedError` when a limit is
+ * reached, and `StoreUnavailableError` or a database error when the shared state
+ * cannot be read. Nothing has been broadcast in any of those cases.
  */
 export async function settlePayment(
   net: NetworkKey,
   payload: PaymentPayload,
   requirements: PaymentRequirements,
 ): Promise<SettleResponse> {
-  const network = NETWORKS[net].caip2;
+  const started = Date.now();
   const auth = readAuthorization(net, payload);
-  const key = auth && `${net}:${auth.payer}:${auth.nonce}`;
-  if (key && !inFlight.claim(key)) {
-    return {
-      success: false,
-      errorReason: "duplicate_settlement",
-      errorMessage: "This authorization is already being settled, or was just settled. Nothing was broadcast.",
-      transaction: "",
-      network,
-      payer: auth.payer,
-    };
-  }
+  const { result, sent } = await runSettlement(
+    {
+      store: store(),
+      sources: facilitatorKeys().sources,
+      verify: () => facilitatorFor(net).verify(payload, requirements),
+      reserve: () => reserveSettlement(net, requirements.payTo),
+      submit: (address, onSigned) =>
+        current.run({ address, onSigned }, () => facilitatorFor(net).settle(payload, requirements)),
+      lookUp: (txHash) => lookUp(net, txHash),
+      deadlineMs: SETTLE_DEADLINE_MS,
+      maxWaitMs: MAX_QUEUE_WAIT_MS,
+      prepareMs: PREPARE_MS,
+    },
+    {
+      net,
+      network: NETWORKS[net].caip2,
+      id: auth ? `${auth.payer}:${auth.nonce}` : digest(JSON.stringify(payload.payload)),
+      payer: auth?.payer,
+      payTo: requirements.payTo,
+      asset: requirements.asset,
+      amount: requirements.amount,
+    },
+  );
+  const latency = Date.now() - started;
 
-  let hold = false;
-  try {
-    // Checked before leasing, so a payment that was never valid cannot occupy a
-    // source account. It is not logged either: nobody paid anything.
-    const verified = await facilitatorFor(net).verify(payload, requirements);
-    if (!verified.isValid) {
-      return {
-        success: false,
-        errorReason: verified.invalidReason ?? "verification_failed",
-        errorMessage: verified.invalidMessage,
-        transaction: "",
-        network,
-        payer: verified.payer,
-      };
-    }
-    limitParties(verified.payer, requirements.payTo);
-
-    let pool = pools.get(net);
-    if (!pool) {
-      pool = new SignerPool(facilitatorKeys().sources, MAX_QUEUE_WAIT_MS);
-      pools.set(net, pool);
-    }
-    let started = 0;
-    let result = await pool.run((address) => {
-      started = Date.now();
-      return leased.run(address, () => facilitatorFor(net).settle(payload, requirements));
-    });
-    const latency = Date.now() - started;
-
-    // Sent but not confirmed: ask the chain before telling anyone it failed.
-    if (!result.success && result.transaction) {
-      const outcome = await lookUp(net, result.transaction);
-      if (outcome === "success") {
-        result = { success: true, transaction: result.transaction, network, payer: result.payer };
-      } else if (outcome === "unknown") {
-        result = {
-          ...result,
-          errorReason: "settlement_unconfirmed",
-          errorMessage: "The transaction was broadcast but not confirmed. Check its hash before retrying.",
-        };
-        hold = true;
-      }
-    }
-    hold ||= result.success;
-
-    // After the response, so a slow database holds up neither the merchant nor
-    // the source account.
-    const settled = result;
-    background(async () => {
+  // After the response, so the log and the Bazaar never hold up a merchant.
+  background(async () => {
+    const fee = sent && result.transaction ? await feeCharged(net, result.transaction) : null;
+    console.log(
+      JSON.stringify({
+        event: "settle",
+        network: net,
+        ok: result.success,
+        reason: result.errorReason ?? null,
+        payTo: requirements.payTo,
+        tx: result.transaction || null,
+        feeStroops: fee,
+        ms: latency,
+      }),
+    );
+    if (sent) {
       await logPayment(net, {
         kind: "settle",
-        ok: settled.success,
-        error_reason: settled.errorReason ?? null,
-        payer: settled.payer ?? null,
-        tx_hash: settled.transaction || null,
+        ok: result.success,
+        error_reason: result.errorReason ?? null,
+        payer: result.payer ?? null,
+        tx_hash: result.transaction || null,
         latency_ms: latency,
-        fee_stroops: settled.transaction ? await feeCharged(net, settled.transaction) : null,
+        fee_stroops: fee,
         ...describe(payload, requirements, net),
       });
-      // A settled payment catalogs the paid endpoint in the Bazaar.
-      if (settled.success) await recordSettle(payload, requirements);
-    });
-    return result;
-  } finally {
-    if (key) inFlight.release(key, hold);
-  }
+    }
+    // A settled payment catalogs the paid endpoint in the Bazaar.
+    if (result.success) await recordSettle(payload, requirements);
+    if (Math.random() < 0.01) await sweep().catch((error) => console.error("[settle] sweep failed:", (error as Error).message));
+  });
+  return result;
 }
 
 /** Maps a CAIP-2 identifier off the wire to the network that serves it. */

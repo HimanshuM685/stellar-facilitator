@@ -4,12 +4,11 @@ import { parseFacilitatorRequest, preflightResponse, errorResponse } from "@/lib
 import { preflight } from "@/lib/guards";
 import { safeErrorMessage } from "@/lib/redact";
 import { NETWORKS } from "@/lib/networks";
-import { SettleBusyError } from "@/lib/settle-queue";
+import { SettleBusyError, StoreUnavailableError } from "@/lib/coordinator";
 
 export const dynamic = "force-dynamic";
-// Ledgers close about every 5s. This is headroom for a queue wait plus a slow
-// confirmation; the library polls for up to `maxTimeoutSeconds`.
-export const maxDuration = 120;
+// The Vercel default, and its maximum on Hobby. `settlePayment` always answers by 240s.
+export const maxDuration = 300;
 
 /**
  * POST /settle — submits the payer's signed authorization on-chain and pays the
@@ -52,6 +51,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         { error: "settle_busy", message: "Too many settlements in progress. Nothing was broadcast; retry the same payment." },
         { status: 503, headers: { "Retry-After": "5" } },
+      );
+    }
+    if (error instanceof StoreUnavailableError) {
+      console.error("[settle] shared state unavailable:", safeErrorMessage(error));
+      return NextResponse.json(
+        { error: "store_unavailable", message: "Settlement is paused because its database is unavailable. Nothing was broadcast; retry the same payment." },
+        { status: 503, headers: { "Retry-After": "30" } },
       );
     }
     return errorResponse("settle", error, (reason, message) =>

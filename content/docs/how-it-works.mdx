@@ -61,11 +61,11 @@ Step 5 protects us. A transaction we sign as source could otherwise be made to s
 
 ## What we do on `/settle`
 
-1. Refuse a repeat of an authorization that is being settled right now, or was settled in the last minute.
-2. Wait for a free source account, up to 20 seconds.
-3. Run all the `/verify` checks again.
+1. Refuse a repeat of an authorization that is being settled, or already was.
+2. Run all the `/verify` checks again.
+3. Count it against the [limits](/docs/limits), then wait for a free source account, up to 20 seconds.
 4. Build a **new transaction** with our source account, containing the payer's call and signed authorization. The envelope the payer sent is thrown away.
-5. Submit it, wait for the ledger, and return the hash.
+5. Record its hash, submit it, wait for the ledger, and return the hash.
 
 ## One sequence number per account
 
@@ -73,7 +73,7 @@ Every transaction from a Stellar account must use that account's next sequence n
 
 So each source account carries one settlement at a time, and the rest queue. A ledger closes about every five seconds, which limits one account to roughly ten settlements a minute.
 
-To go faster, the operator adds **channel accounts**. Each settlement takes a free channel, which lends only its sequence number. The main account pays the fee by wrapping the transaction in a fee bump. Three channels allow three settlements at the same time, and there is still just one account to keep topped up.
+To go faster, the operator adds **channel accounts**. Each settlement takes a free channel, which lends only its sequence number. The main account pays the fee by wrapping the transaction in a fee bump. Fifty channels allow fifty settlements at the same time, and there is still just one account to keep topped up. Our server instances agree on who uses which channel through a shared database.
 
 If nothing frees up within 20 seconds, `/settle` answers `503 settle_busy`. Nothing was broadcast, and the same payment can be sent again while its authorization is still valid.
 
@@ -82,6 +82,10 @@ If nothing frees up within 20 seconds, `/settle` answers `503 settle_busy`. Noth
 If a client sends one payment to your API twice at the same moment, both requests pass `/verify`, because neither has settled yet. Only one can be right.
 
 We answer the second with `duplicate_settlement` rather than repeating the first one's success. Had we said "yes" to both, your server would have served two responses for one payment. The network enforces the same rule through the nonce; refusing early just saves us the fee for a transaction that cannot succeed.
+
+## When we lose sight of a transaction
+
+If our connection to the network drops after we send a transaction, we do not know whether it landed. We say so, with `settlement_unconfirmed`, rather than guess. We store its hash before sending, so when the merchant sends the same payment again, any of our servers can look it up and give the real answer. If it landed, the merchant gets that success once. If it can no longer land, the payment can be settled afresh.
 
 ## The trust model
 
@@ -98,7 +102,7 @@ What we are able to do with an authorization you hand us:
 | **Decline to submit it** | **Yes** | Nothing prevents this |
 | **Learn that the payment exists** | **Yes** | We see payer, merchant, amount and URL |
 
-That last row is the real cost of using a facilitator: metadata. We publish it in the [transaction log](/logs). We do not store authorizations or nonces.
+That last row is the real cost of using a facilitator: metadata. We publish it in the [transaction log](/logs). We do not store authorizations or nonces, only a hash that lets us recognize a repeat.
 
 If we were fully compromised, the loss is the XLM in our own accounts. There is no pool of customer funds, because nothing is pooled.
 

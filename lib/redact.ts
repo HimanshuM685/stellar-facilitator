@@ -9,7 +9,7 @@
  */
 
 const URL_PATTERN = /\b(?:https?|wss?):\/\/\S+/gi;
-/** A Stellar secret key. Nothing should ever put one in an error; this is the backstop. */
+/** A Stellar private key. Nothing should ever put one in an error; this is the backstop. */
 const SECRET_PATTERN = /\bS[A-Z2-7]{55}\b/g;
 /**
  * Signatures, XDR and any other long base64 or hex run. Addresses are 56

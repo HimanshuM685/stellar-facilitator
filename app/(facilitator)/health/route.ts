@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { facilitatorKeys, rpcFor, spendableXlm, xlmBalance, type FacilitatorKeys } from "@/lib/chain";
+import { store, storeProblem } from "@/lib/coordinator";
 import { dbHealthy } from "@/lib/db";
 import { config } from "@/lib/guards";
 import { NETWORK_KEYS, NETWORKS, type NetworkKey } from "@/lib/networks";
@@ -16,8 +17,9 @@ type NetworkHealth = {
   ledger?: number;
   /** XLM the fee payer can spend; its account reserve is already excluded. */
   spendableXlm?: string;
-  /** Settlements that can run at the same time. */
+  /** Settlements that can run at the same time, and how many more could start now. */
   parallelSettles?: number;
+  freeNow?: number;
   /** At the configured fee ceiling, so the real number is higher. */
   minSettlesLeft?: number;
 };
@@ -33,23 +35,32 @@ async function networkHealth(net: NetworkKey, keys: FacilitatorKeys): Promise<Ne
     const { sequence } = await rpcFor(net).getLatestLedger();
     // An account that was never funded does not exist, which is the usual state
     // of a new deployment, and of every Testnet account after a reset.
-    const existing = await Promise.all([keys.payer, ...keys.sources].map((a) => xlmBalance(net, a)));
-    if (existing[0] === null) {
+    if ((await xlmBalance(net, keys.payer)) === null) {
       return { ...base, status: "degraded", ledger: sequence, detail: "The signer account does not exist on this network. Fund it with XLM." };
     }
-    if (existing.includes(null)) {
-      return { ...base, status: "degraded", ledger: sequence, detail: "At least one channel account does not exist on this network. Fund it with XLM." };
-    }
 
-    const spendable = await spendableXlm(net, keys.payer);
-    const low = spendable < config.minSignerBalanceStroops;
+    const [spendable, capacity] = await Promise.all([
+      spendableXlm(net, keys.payer),
+      store().capacity(net, keys.sources).catch(() => null),
+    ]);
+    const problem =
+      spendable < config.minSignerBalanceStroops
+        ? "Signer XLM balance is below the operating floor."
+        : capacity === null
+          ? "The settlement database is unreachable, so /settle is paused."
+          : capacity.total === 0
+            ? "No channel account exists on this network. Run pnpm setup-channels."
+            : net === "mainnet" && !process.env.RPC_URL_MAINNET
+              ? "RPC_URL_MAINNET is not set, so mainnet uses a public RPC that cannot carry production traffic."
+              : undefined;
     return {
       ...base,
-      status: low ? "degraded" : "ok",
-      detail: low ? "Signer XLM balance is below the operating floor." : undefined,
+      status: problem ? "degraded" : "ok",
+      detail: problem,
       ledger: sequence,
       spendableXlm: formatUnits(spendable, XLM_DECIMALS),
-      parallelSettles: keys.sources.length,
+      parallelSettles: capacity?.total,
+      freeNow: capacity?.free,
       minSettlesLeft: Number(spendable / BigInt(config.maxSettleFeeStroops)),
     };
   } catch (error) {
@@ -64,16 +75,17 @@ async function readHealth(): Promise<{ body: object; status: number }> {
   } catch (error) {
     return { body: { status: "degraded", detail: (error as Error).message, networks: [] }, status: 503 };
   }
+  const problem = storeProblem();
+  if (problem) return { body: { status: "degraded", signer: keys.payer, detail: problem, networks: [] }, status: 503 };
 
   const [networks, db] = await Promise.all([
     Promise.all(NETWORK_KEYS.map((net) => networkHealth(net, keys))),
     dbHealthy(),
   ]);
 
-  // The database only holds the public log; settlement works without it.
   const degraded = networks.some((n) => n.status === "degraded");
   return {
-    body: { status: degraded ? "degraded" : "ok", signer: keys.payer, db: db ? "ok" : "unreachable", networks },
+    body: { status: degraded ? "degraded" : "ok", signer: keys.payer, db: db ? "ok" : process.env.DATABASE_URL ? "unreachable" : "not configured", networks },
     status: degraded ? 503 : 200,
   };
 }
@@ -84,11 +96,11 @@ let cached: { at: number; health: ReturnType<typeof readHealth> } | undefined;
 /**
  * GET /health — operational state per network. Safe to expose publicly: it
  * reveals the signer address (which is on-chain anyway) and balances, never a key.
- * Callers share one read per 10 seconds, so polling cannot use up the RPC quota
+ * Callers share one read per 10 seconds, here and at Vercel's edge, so polling cannot use up the RPC quota
  * that /settle depends on.
  */
 export async function GET() {
   if (!cached || Date.now() - cached.at > CACHE_MS) cached = { at: Date.now(), health: readHealth() };
   const { body, status } = await cached.health;
-  return NextResponse.json(body, { status });
+  return NextResponse.json(body, { status, headers: { "Cache-Control": "public, s-maxage=10" } });
 }
